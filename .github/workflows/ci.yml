@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Build and Test (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux
+            target: x86_64-linux-gnu
+          - os: windows-latest
+            platform: windows
+            target: x86_64-windows-gnu
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: "0.17.1"
+      - run: zig version
+      - name: Build
+        run: zig build -Dtarget=${{ matrix.target }} -Dcpu=baseline -Doptimize=ReleaseSafe
+      - name: Test
+        run: zig build test -Dtarget=${{ matrix.target }} -Dcpu=baseline -Doptimize=ReleaseSafe
+
+      # Artifact ZIPs do not preserve Unix executable permissions.
+      - name: Package Linux binaries
+        if: runner.os == 'Linux'
+        run: tar -czf mc7vm-linux-x86_64.tar.gz -C zig-out .
+      - name: Upload Linux artifact
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: mc7vm-linux-x86_64
+          path: mc7vm-linux-x86_64.tar.gz
+          if-no-files-found: error
+      - name: Upload Windows artifact
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: mc7vm-windows-x86_64
+          path: zig-out/
+          if-no-files-found: error
