@@ -23,9 +23,14 @@ pub const Result = struct {
 pub const Ref = struct {
     kind: enum { bit, mem, imm } = .mem,
     area: u16 = 0, // see Memory.area
+    /// dynamic pointer-slot offset (blob desc 0x6x / 0x8x): where the BIG-ENDIAN bit index lives (area, byte offset); dyn_area 0 = static
+    dyn_area: u16 = 0,
+    dyn_off: u32 = 0,
     off: u32 = 0, // byte offset (mem) or bit address (bit)
     size: u8 = 0, // bytes
     imm: u64 = 0,
+    /// blob header bits 24..30 (e.g. condition class of string compares, bit 4 = NEGATED of JMP_BOOL / JMP_CMP_IN)
+    aux: u8 = 0,
 };
 
 pub const Ctx = struct {
@@ -39,15 +44,78 @@ pub const Ctx = struct {
     blob: []const u32 = &.{},
     /// first descriptor dword of the current operand blob (CONVERT keeps its dest/src type codes in the unused bytes)
     xdesc: u32 = 0,
+    /// statement flag {ENO}: after the op RLO := 'no overflow' (verified on the DLL for ADD/SUB/MUL Int and MOVE; floats unverified -> always ok)
+    eno: bool = false,
+    eno_ok: bool = true,
     /// remaining step budget (native backend)
     budget: u64 = std.math.maxInt(u64),
-    /// Status-word bits.  NOT observable on the reference DLL (its templates never raise OV/OS in the corpus), so these
-    /// follow the Python VM / S7 semantics: OV+OS (OS sticky) and BR=false on division by zero, OV+OS on float domain
-    /// errors (SQRT<0, LN<=0, ASIN/ACOS outside [-1,1], EXP overflow).  Carried across basic blocks by the program executor.
+    /// PYTHON-VM EXTENSION (NOT the VPLC): status-word bits BR / OV / OS.  The VPLC has no status word: LD_STW/A_STW/GET_STW/SET_STW/
+    /// JMP_STW have no templates in the DLL (nor in the ARM firmware's tables) and its math errors abort the block with an error kind
+    /// instead of setting flags.  These bits exist only so packages built by the Python toolchain keep their BR/OV/OS jumps working;
+    /// they follow the Python VM / S7 semantics (OV+OS, BR=false on division by zero, OV+OS on float domain errors).  Nothing in the
+    /// VPLC-faithful path reads them.  Carried across basic blocks by the program executor.
     br: bool = true,
     ov: bool = false,
     os: bool = false,
 };
+
+/// Block calls: CALL_INDEX (templates 1134..1137 by callee kind) prepares a call frame for callee (index, hash); the caller then fills @SC / @PC;
+/// CALL_EXECUTE (106) runs the callee, RLO := the callee's returned RLO; CALL_FRAME_CLEAR (107) ends the sequence (RLO &= "a call was prepared").
+/// EVIDENCE: the control flow follows the DLL handlers' disassembly (frame flags, RLO write-back); the callee lookup goes through the executive's block
+/// table, which the oracle does not have -- a host-supplied `mem.CallHost` stands in for it.  Not oracle-verified at run time.
+fn clearCallFrame(m: *mem_mod.Memory) void {
+    @memset(m.native[mem_mod.sc_base..][0..mem_mod.sc_len], 0);
+    for (256..384) |i| m.pslots[i] = .{};
+}
+fn callIndex(c: *Ctx, o: []const Ref, tid: u32) Fault!void {
+    if (o.len < 3) return error.BadOperand;
+    const m = c.mem;
+    const idx: u32 = @intCast(((o[0].imm & 0xffff) -| 4) / 12);
+    const hash: u32 = @truncate(o[1].imm);
+    const h = m.call_host orelse return error.Abort;
+    if (!h.resolve(h.ctx, idx, hash, tid)) return error.Abort; // unknown callee: the DLL raises error 0x253e
+    clearCallFrame(m);
+    m.call = .{ .pending = true, .index = idx, .hash = hash };
+}
+fn callExecute(c: *Ctx) Fault!void {
+    const m = c.mem;
+    if (!m.call.pending) return; // handler: no prepared call -> nothing to do
+    const h = m.call_host orelse return error.Abort;
+    c.rlo = try h.run(h.ctx, m, c.rlo, m.call.index);
+}
+fn callClear(c: *Ctx) Fault!void {
+    const m = c.mem;
+    c.rlo = c.rlo and m.call.pending;
+    m.call = .{};
+    clearCallFrame(m);
+}
+
+/// ADDOFF_GRANT dst src off size (template 1157, from the DLL handler): derive a pointer slot from another one.
+/// Operands: dst / src slot structs (blob descriptor 0x5x, payload = ctx byte offset of the 52-byte slot struct), bit offset, byte size (BE).
+/// src bound: off%8 != 0 -> block aborted (error 0x252d), dst unbound; off/8 + size > src size -> dst unbound; else dst := src window
+/// [off/8, off/8+size) (flags, i.e. read-only, copied).  src unbound: dst unbound.
+fn addoffGrant(c: *Ctx, o: []const Ref) Fault!void {
+    if (o.len < 4) return error.BadOperand;
+    const dst: usize = slotIdxCtx(o[0].off);
+    const src: usize = slotIdxCtx(o[1].off);
+    const off = try getInt(u32, c, o[2]);
+    const size = try getInt(u32, c, o[3]);
+    const s = c.mem.pslots[src];
+    if (!s.bound) {
+        c.mem.pslots[dst] = .{};
+        return;
+    }
+    if (off & 7 != 0) {
+        c.mem.pslots[dst] = .{};
+        return error.Abort;
+    }
+    const first: usize = off / 8;
+    if (first + @as(usize, size) > s.data.len) {
+        c.mem.pslots[dst] = .{};
+        return;
+    }
+    c.mem.pslots[dst] = .{ .data = s.data[first..][0..size], .bound = true, .ro = s.ro };
+}
 
 pub const Handler = *const fn (*Ctx, []const Ref) Fault!void;
 
@@ -57,12 +125,81 @@ fn sizeOf(code: u8) u8 {
     return code;
 }
 
+fn slotIdxWord(w: u32) u16 {
+    const n: u16 = @intCast(w & 0xff);
+    return if ((w >> 24) & 0xF8 == 0xA8) 128 + n else n;
+}
+fn slotIdxCtx(off: u32) u16 {
+    if (off >= 10038) return 256 + @as(u16, @intCast(@min((off - 10038) / 52, 127)));
+    return if (off >= 3350) @intCast((off - 3350) / 52) else 128 + @as(u16, @intCast((off -| 456) / 52));
+}
+fn setPtr(r: *Ref, idx: u16, bitoff: u32, size: u8) void {
+    r.area = 0x8000 + idx;
+    r.size = size;
+    if (size == 0) {
+        r.kind = .bit;
+        r.off = bitoff;
+    } else {
+        r.kind = .mem;
+        r.off = bitoff >> 3;
+    }
+}
+
+/// Dispatch a handler; resolves dynamic pointer-slot offsets (desc 0x6x/0x8x: BE bit index read from a slot) first.
+pub inline fn invoke(h: Handler, c: *Ctx, refs: []const Ref) Fault!void {
+    if (!c.eno) return invokeRaw(h, c, refs);
+    c.eno_ok = true;
+    try invokeRaw(h, c, refs);
+    c.rlo = c.eno_ok;
+}
+
+inline fn invokeRaw(h: Handler, c: *Ctx, refs: []const Ref) Fault!void {
+    var dyn = false;
+    for (refs) |r| {
+        if (r.dyn_area != 0) dyn = true;
+    }
+    if (!dyn) return h(c, refs) catch |e| return ptrFault(e, refs);
+    var tmp: [16]Ref = undefined;
+    @memcpy(tmp[0..refs.len], refs);
+    for (tmp[0..refs.len]) |*r| {
+        if (r.dyn_area == 0) continue;
+        const a = c.mem.area(r.dyn_area) orelse return error.Abort;
+        if (r.dyn_off + 4 > a.len) return error.Abort;
+        const bit = std.mem.readInt(u32, a[r.dyn_off..][0..4], .big);
+        if (bit > 0x7FFFFF) return error.Abort;
+        r.off = if (r.kind == .bit) bit else bit >> 3;
+        r.dyn_area = 0;
+    }
+    return h(c, tmp[0..refs.len]) catch |e| return ptrFault(e, refs);
+}
+
+/// A bad pointer-slot access (unbound slot, window overrun, write to a read-only slot) is a reported DLL error (slow path, err 9516 etc.):
+/// the block is aborted (err_kind), it is not a machine fault.
+fn ptrFault(e: Fault, refs: []const Ref) Fault {
+    if (e == error.OutOfRange or e == error.BadOperand) {
+        for (refs) |r| {
+            if (r.area >= 0x8000 and r.area < 0x8180) return error.Abort;
+        }
+    }
+    return e;
+}
+
 /// Parse the operand list of a blob (skipping `lead` leading words).
 pub fn parseBlob(blob: []const u32, lead: usize, out: []Ref) usize {
     const hdr = blob[lead + 1];
+    // NADDR_DIRECT_GRANT private blob [size, 0, flags, 0x101, slot word, 0x8e000000 | bit offset] (see compile.zig): four immediates
+    if (lead == 0 and hdr == 0 and out.len >= 4 and blob.len >= 6 and blob[3] == 0x101 and (blob[2] == 2 or blob[2] == 0x40000002) and blob[5] >> 24 == 0x8e) {
+        for ([_]u32{ blob[0], blob[2], blob[4], blob[5] & 0xffffff }, 0..) |v, i| out[i] = .{ .kind = .imm, .imm = v };
+        return 4;
+    }
     const cnt: usize = hdr & 0xffff;
     const nd = @max(1, (cnt + 3) / 4);
     var pi: usize = lead + 2 + nd;
+    // string operands (descriptor 9) are preceded by one zero pad word in the payload area
+    const has_str = for (0..cnt) |k| {
+        if (@as(u8, @truncate(blob[lead + 2 + k / 4] >> @intCast(8 * (k % 4)))) & 0x0f == 9) break true;
+    } else false;
+    if (has_str) pi += 1;
     var n: usize = 0;
     var i: usize = 0;
     while (i < cnt and n < out.len) : (i += 1) {
@@ -72,7 +209,31 @@ pub fn parseBlob(blob: []const u32, lead: usize, out: []Ref) usize {
         var r = Ref{};
         switch (d >> 4) {
             0x0 => {
-                if (d == 0) {
+                if (d == 0 and p >> 24 == 0x93) {
+                    r.kind = .bit;
+                    r.area = 0x7002;
+                    r.off = 32 * (p & 0xffffff);
+                } else if (d != 0 and p >> 24 == 0x93) {
+                    r.kind = .mem;
+                    r.area = 0x7002;
+                    r.off = 4 * (p & 0xffffff);
+                    r.size = d & 15;
+                } else if (d == 0 and (p >> 24 == 0xa0 or p >> 24 == 0xb0 or p >> 24 == 0x94)) {
+                    // bool slots: bit n of the native slot storage, 8 bytes below the first scalar slot (SL 0x78, SB 0x856, SC 0x2276;
+                    // SB position verified against the DLL, SL/SC by analogy)
+                    r.kind = .bit;
+                    r.area = 0x7001;
+                    const base: u32 = switch (p >> 24) {
+                        0xa0 => 0x70,
+                        0xb0 => 0x84e,
+                        else => 0x226e,
+                    };
+                    r.off = base * 8 + (p & 0xffffff);
+                } else if (d == 0 and p >> 24 == 0x92) {
+                    r.kind = .bit;
+                    r.area = 0x7002;
+                    r.off = p & 0xffffff;
+                } else if (d == 0) {
                     r.kind = .bit;
                     r.area = @truncate(p >> 24);
                     r.off = p & 0xffffff;
@@ -90,18 +251,36 @@ pub fn parseBlob(blob: []const u32, lead: usize, out: []Ref) usize {
                 r.off = p & 0xffffff;
                 r.size = d & 15;
             },
-            0x6 => {
-                // absolute DB access (DBPI): payload = byte offset / bit address, next word = DB number
-                const dbn: u16 = @truncate(blob[pi]);
+            0x5 => {
+                // native slot (@SL/@SB): payload = ctx-relative byte offset into the slot storage (S7 big-endian data)
+                r.kind = .mem;
+                r.area = 0x7001;
+                r.off = p;
+                r.size = d & 15;
+            },
+            0x7, 0x9 => {
+                // pointer-slot operand, static bit offset.  0x7: payload = slot word (class 0xA8/0xB8 | n), next = bit offset
+                // 0x9: payload = ctx byte offset of the slot struct, next = bit offset
+                const q = blob[pi];
                 pi += 1;
-                r.area = 0x1000 + dbn;
-                if (d & 15 == 0) {
-                    r.kind = .bit;
-                    r.off = p;
+                setPtr(&r, if (d >> 4 == 7) slotIdxWord(p) else slotIdxCtx(p), q, d & 15);
+            },
+            0x6, 0x8 => {
+                // pointer-slot operand, dynamic bit offset (BE u32 read from a native/global slot at run time)
+                const q = blob[pi];
+                pi += 1;
+                setPtr(&r, if (d >> 4 == 6) slotIdxWord(p) else slotIdxCtx(p), 0, d & 15);
+                if (d >> 4 == 6) {
+                    r.dyn_off = switch (q >> 24) {
+                        0x93 => 4 * (q & 0xffffff),
+                        0xa3 => 216 + 4 * (q & 0xffffff),
+                        0xb3 => 2326 + 4 * (q & 0xffffff),
+                        else => 0,
+                    };
+                    r.dyn_area = if (q >> 24 == 0x93) 0x7002 else 0x7001;
                 } else {
-                    r.kind = .mem;
-                    r.off = p;
-                    r.size = d & 15;
+                    r.dyn_off = q;
+                    r.dyn_area = 0x7001;
                 }
             },
             0x4 => {
@@ -131,6 +310,7 @@ pub fn parseBlob(blob: []const u32, lead: usize, out: []Ref) usize {
             },
             else => {},
         }
+        r.aux = @truncate((hdr >> 24) & 0x7f);
         out[n] = r;
         n += 1;
     }
@@ -138,7 +318,50 @@ pub fn parseBlob(blob: []const u32, lead: usize, out: []Ref) usize {
 }
 
 inline fn areaSlice(c: *Ctx, area: u16) ![]u8 {
-    return c.mem.area(area) orelse error.BadOperand;
+    return c.mem.area(area) orelse (if (area == 0x08) error.Abort else error.BadOperand);
+}
+
+/// RET <operand>: the block returns with RLO := the operand's bit value (verified on the DLL: `RET %M0.0` returns M0.0; `RET TRUE` returns 1).
+/// Address of stream word 0 as the DLL sees it (JMP_IN stores `code_base + 4*word` as the return address, JMP_OUT jumps back to it).
+/// The DLL's value is a heap address; tests set it to the corpus' `first`.
+pub var code_base: u32 = 0x42cd0648;
+/// JMP_OUT (template 988) only follows addresses inside the executive's code window [0x42cd0648, 0x432d0648) (DLL sub_101eefe0); any other
+/// address is fatal for the block.  The DLL oracle harness keeps block code on the heap (outside the window), so JMP_OUT always aborts there.
+pub const code_window = [2]u32{ 0x42cd0648, 0x432d0648 };
+
+fn jclassTaken(c: *const Ctx, cls: u8) bool {
+    return cls == 0x0c or (cls == 0x0d and c.rlo) or (cls == 0x0e and !c.rlo);
+}
+
+/// JMP_IN{COND} (template 987): when taken, stores the return address (BE) into the local32 operand; true = jump to the label.
+pub fn jinStep(c: *Ctx, cls: u8, refs: []const Ref, ret_word: u32) Fault!bool {
+    if (!jclassTaken(c, cls)) return false;
+    try setInt(u32, c, refs[0], code_base +% 4 *% ret_word);
+    return true;
+}
+
+/// JMP_OUT{COND} (template 988): when taken, returns the word index the local32 operand points at (error.Abort for a wild address).
+pub fn joutStep(c: *Ctx, cls: u8, refs: []const Ref, nwords: usize) Fault!?u32 {
+    if (!jclassTaken(c, cls)) return null;
+    const v = try getInt(u32, c, refs[0]);
+    if (v < code_window[0] or v >= code_window[1]) return error.Abort;
+    if (v < code_base or (v - code_base) % 4 != 0) return error.Abort;
+    const w = (v - code_base) / 4;
+    if (w >= nwords) return error.Abort;
+    return w;
+}
+
+/// compare-and-jump record (class 0x12) step: run the handler (it reports "jump" in RLO), restore RLO; true = jump taken
+pub fn jcmpStep(h: Handler, c: *Ctx, refs: []const Ref) Fault!bool {
+    const saved = c.rlo;
+    try invoke(h, c, refs);
+    const taken = c.rlo;
+    c.rlo = saved;
+    return taken;
+}
+
+pub fn retOperand(c: *Ctx, refs: []const Ref) void {
+    c.rlo = if (refs.len > 0) (getBit(c, refs[0]) catch false) else false;
 }
 
 inline fn flagOv(c: *Ctx) void {
@@ -149,6 +372,34 @@ inline fn flagDiv0(c: *Ctx) void {
     c.ov = true;
     c.os = true;
     c.br = false;
+}
+
+/// big-endian unsigned read of a memory operand using the size from its blob descriptor (1/2/4/8 bytes)
+fn getCountRef(c: *Ctx, r: Ref) Fault!u64 {
+    if (r.kind == .imm) return r.imm;
+    if (r.kind != .mem) return error.BadOperand;
+    const a = try areaSlice(c, r.area);
+    const n: usize = if (r.size == 0) 1 else r.size;
+    if (n > 8 or r.off + n > a.len) return error.OutOfRange;
+    var v: u64 = 0;
+    for (a[r.off..][0..n]) |b| v = (v << 8) | b;
+    return v;
+}
+
+fn setSized(c: *Ctx, r: Ref, v: u64) Fault!void {
+    if (r.kind != .mem) return error.BadOperand;
+    if (c.mem.isRo(r.area)) return error.BadOperand;
+    const a = try areaSlice(c, r.area);
+    const n: usize = if (r.size == 0) 1 else r.size;
+    if (n > 8 or r.off + n > a.len) return error.OutOfRange;
+    var i: usize = 0;
+    while (i < n) : (i += 1) a[r.off + i] = @truncate(v >> @intCast(8 * (n - 1 - i)));
+}
+
+fn bitAt(r: Ref, i: u64) Ref {
+    var q = r;
+    q.off = r.off + @as(u32, @intCast(i));
+    return q;
 }
 
 fn getBit(c: *Ctx, r: Ref) Fault!bool {
@@ -165,7 +416,9 @@ fn getBit(c: *Ctx, r: Ref) Fault!bool {
 }
 
 fn setBit(c: *Ctx, r: Ref, v: bool) Fault!void {
+    if (r.kind == .mem and r.size == 1) return setInt(u8, c, r, @intFromBool(v)); // BBool (byte-backed bool) extension
     if (r.kind != .bit) return error.BadOperand;
+    if (c.mem.isRo(r.area)) return error.BadOperand;
     const a = try areaSlice(c, r.area);
     const byte = r.off >> 3;
     if (byte >= a.len) return error.OutOfRange;
@@ -186,6 +439,7 @@ fn getInt(comptime T: type, c: *Ctx, r: Ref) Fault!T {
 fn setInt(comptime T: type, c: *Ctx, r: Ref, v: T) Fault!void {
     const U = @Int(.unsigned, @bitSizeOf(T));
     if (r.kind != .mem) return error.BadOperand;
+    if (c.mem.isRo(r.area)) return error.BadOperand;
     const a = try areaSlice(c, r.area);
     const n = @sizeOf(T);
     if (r.off + n > a.len) return error.OutOfRange;
@@ -195,6 +449,12 @@ fn setInt(comptime T: type, c: *Ctx, r: Ref, v: T) Fault!void {
 fn getF(comptime T: type, c: *Ctx, r: Ref) Fault!T {
     const U = @Int(.unsigned, @bitSizeOf(T));
     return daz(T, @as(T, @bitCast(try getInt(U, c, r))));
+}
+
+/// raw float read: NO denormals-are-zero (the DLL's ADD/SUB templates keep denormal inputs; MUL/DIV/compare etc. use getF)
+fn getFraw(comptime T: type, c: *Ctx, r: Ref) Fault!T {
+    const U = @Int(.unsigned, @bitSizeOf(T));
+    return @as(T, @bitCast(try getInt(U, c, r)));
 }
 
 fn setF(comptime T: type, c: *Ctx, r: Ref, v: T) Fault!void {
@@ -233,7 +493,7 @@ fn Ty(comptime code: u8) ?type {
 
 // ---------------------------------------------------------------- handlers
 
-const Op = enum { ld, ldn, a, an, o, on, x, xn, st, stn, set, clr, s, r, ld_cmp, a_cmp, o_cmp, x_cmp, move, add, sub, mul, div, mod, neg, abs, min, max, and_, or_, xor_, convert, bit_ld, bit_set, bit_st, bit_get, swap, a_st, st_ld, a_st_ld, move_f, slq, srq, sl, sr, rl, rr, fp, fn_, edge_p, edge_n, st_fp, st_fn, in_, sel, limit, block, math1, rnd, pow_r, zero_dest, rlq, rrq, st_blk, stn_blk, noop, stack_entry, ofi, get_slice, set_slice, crc, fop, cu_iec, cd_iec, s_iec, r_iec, cv, pv, none };
+const Op = enum { call_index, call_exec, call_clear, addoff, ld_ok, jmp_bool, jmp_rng, str_copy, cmp_str, fill_bool_blk, move_bool_blk, ffbs, ld, ldn, a, an, o, on, x, xn, st, stn, set, clr, s, r, ld_cmp, a_cmp, o_cmp, x_cmp, move, add, sub, mul, div, mod, neg, abs, min, max, and_, or_, xor_, convert, bit_ld, bit_set, bit_st, bit_get, swap, a_st, st_ld, a_st_ld, move_f, slq, srq, sl, sr, rl, rr, fp, fn_, edge_p, edge_n, st_fp, st_fn, in_, sel, limit, block, math1, rnd, pow_r, zero_dest, rlq, rrq, st_blk, stn_blk, noop, stack_entry, ofi, get_slice, set_slice, crc, fop, cu_iec, cd_iec, s_iec, r_iec, cv, pv, none };
 
 const Var = struct { comb: u8 = 0, neg: bool = false };
 
@@ -264,6 +524,18 @@ fn combine(c: *Ctx, comb: u8, neg: bool, h0: bool) void {
 
 fn classify(name: []const u8) Op {
     const m = std.mem.eql;
+    if (m(u8, name, "LD_OK")) return .ld_ok;
+    if (m(u8, name, "ADDOFF_GRANT")) return .addoff;
+    if (m(u8, name, "CALL_INDEX")) return .call_index;
+    if (m(u8, name, "CALL_EXECUTE")) return .call_exec;
+    if (m(u8, name, "CALL_FRAME_CLEAR")) return .call_clear;
+    if (m(u8, name, "JMP_BOOL")) return .jmp_bool;
+    if (m(u8, name, "JMP_CMP_IN")) return .jmp_rng;
+    if (m(u8, name, "STR_COPY")) return .str_copy;
+    if (m(u8, name, "LD_CMP_STR") or m(u8, name, "A_CMP_STR") or m(u8, name, "O_CMP_STR") or m(u8, name, "X_CMP_STR")) return .cmp_str;
+    if (m(u8, name, "FILL_BOOL_BLOCK")) return .fill_bool_blk;
+    if (m(u8, name, "MOVE_BOOL_BLOCK")) return .move_bool_blk;
+    if (m(u8, name, "FIND_FIRST_BIT_SET")) return .ffbs;
     if (m(u8, name, "LD_BOOL")) return .ld;
     if (m(u8, name, "LDN_BOOL")) return .ldn;
     if (m(u8, name, "A_BOOL")) return .a;
@@ -368,7 +640,7 @@ fn convType(code: u8) ?CT {
         3 => .u8_,
         4 => .u16,
         5 => .u32,
-        6 => .i8_,
+        0 => .i8_,
         7 => .i64,
         8 => .f32_,
         9 => .f64_,
@@ -392,11 +664,11 @@ fn runConvert(c: *Ctx, o: []const Ref) Fault!void {
         .i64 => iv = try getInt(i64, c, o[1]),
         .u64 => iv = try getInt(u64, c, o[1]),
         .f32_ => {
-            fv = try getF(f32, c, o[1]);
+            fv = try getFraw(f32, c, o[1]);
             src_f = true;
         },
         .f64_ => {
-            fv = try getF(f64, c, o[1]);
+            fv = try getFraw(f64, c, o[1]);
             src_f = true;
         },
     }
@@ -754,8 +1026,60 @@ fn canon(comptime T: type, r: T) T {
 
 /// DAZ: the DLL runs with denormals-are-zero
 fn daz(comptime T: type, x: T) T {
-    if (x != 0 and !std.math.isNormal(x) and !std.math.isInf(x) and !std.math.isNan(x)) return 0;
+    if (x != 0 and !std.math.isNormal(x) and !std.math.isInf(x) and !std.math.isNan(x)) return std.math.copysign(@as(T, 0), x); // flushes to a SIGNED zero (1 / -denormal = -inf on the DLL)
     return x;
+}
+
+/// STRING operand: [max][len][chars].  Valid when len <= max (a view into the area, bounds checked).
+const StrView = struct { mx: u8, len: u8, at: []u8 };
+fn strView(c: *Ctx, r: Ref) Fault!?StrView {
+    if (r.kind != .mem) return error.BadOperand;
+    const a = try areaSlice(c, r.area);
+    if (r.off + 2 > a.len) return error.Abort;
+    const mx = a[r.off];
+    const ln = a[r.off + 1];
+    if (ln > mx) return error.Abort; // DLL: invalid header (len > max) -> error state 4 and the block aborts (checked with following statements, tools/gen_cstrs.py)
+    if (r.off + 2 + @as(usize, mx) > a.len) return error.Abort;
+    return StrView{ .mx = mx, .len = ln, .at = a[r.off .. r.off + 2 + @as(usize, mx)] };
+}
+
+/// STR_COPY dest, src (DLL template 1016): nothing happens when either string header is invalid; otherwise len := min(src.len, dest.max).
+fn strCopy(c: *Ctx, o: []const Ref) Fault!void {
+    const d = (try strView(c, o[0])) orelse return;
+    const sv = (try strView(c, o[1])) orelse return;
+    if (c.mem.isRo(o[0].area)) return error.BadOperand;
+    const n = @min(sv.len, d.mx);
+    std.mem.copyForwards(u8, d.at[2..][0..n], sv.at[2..][0..n]);
+    d.at[1] = n;
+}
+
+/// {LD,A,O,X}_CMP_STR: bytewise unsigned lexicographic compare (shorter prefix is smaller); an invalid string makes the result FALSE
+/// (the condition class travels in blob header bits 24+, handed over in Ref.imm of the string operands).
+fn strCmp(c: *Ctx, o: []const Ref, comptime kind: u8) Fault!void {
+    const cc: u8 = o[0].aux;
+    var h = false;
+    const a = try strView(c, o[0]);
+    const b = try strView(c, o[1]);
+    if (a != null and b != null) {
+        const x = a.?.at[2..][0..a.?.len];
+        const y = b.?.at[2..][0..b.?.len];
+        const ord = std.mem.order(u8, x, y);
+        h = switch (cc) {
+            1 => ord == .eq,
+            2 => ord != .eq,
+            3 => ord == .gt,
+            4 => ord == .lt,
+            5 => ord != .lt,
+            6 => ord != .gt,
+            else => false,
+        };
+    }
+    switch (kind) {
+        'L' => c.rlo = h,
+        'A' => c.rlo = c.rlo and h,
+        'O' => c.rlo = c.rlo or h,
+        else => c.rlo = c.rlo != h,
+    }
 }
 
 fn cmpHolds(comptime cls: u8, a: anytype, b: anytype) bool {
@@ -773,6 +1097,12 @@ fn cmpHolds(comptime cls: u8, a: anytype, b: anytype) bool {
 fn Gen(comptime op: Op, comptime tc: u8, comptime cls: u8, comptime vr: Var, comptime bname: []const u8) type {
     return struct {
         fn run(c: *Ctx, o: []const Ref) Fault!void {
+            if (comptime op == .addoff) return addoffGrant(c, o);
+            if (comptime op == .call_index) return callIndex(c, o, 1103 + @as(u32, tc));
+            if (comptime op == .call_exec) return callExecute(c);
+            if (comptime op == .call_clear) return callClear(c);
+            if (comptime op == .str_copy) return strCopy(c, o);
+            if (comptime op == .cmp_str) return strCmp(c, o, comptime bname[0]);
             if (comptime tc == 0) return runNoType(c, o);
             if (comptime Ty(tc) == null) return error.Unimplemented;
             return runTyped(Ty(tc).?, c, o);
@@ -780,6 +1110,29 @@ fn Gen(comptime op: Op, comptime tc: u8, comptime cls: u8, comptime vr: Var, com
 
         fn runTyped(comptime T: type, c: *Ctx, o: []const Ref) Fault!void {
             switch (op) {
+                .fill_bool_blk, .move_bool_blk => {
+                    // (dst bit, src bit, count): the count is read once; bits are copied one at a time, forward, reading live (overlap = DLL behaviour)
+                    const n = try getCountRef(c, o[2]);
+                    var i: u64 = 0;
+                    const v = if (op == .fill_bool_blk) (getBit(c, o[1]) catch |e| if (e == error.OutOfRange) false else return e) else false;
+                    // like the DLL, bits that fall outside the area are dropped without a fault
+                    while (i < n) : (i += 1) {
+                        const bv = if (op == .fill_bool_blk) v else getBit(c, bitAt(o[1], i)) catch |e| {
+                            if (e == error.OutOfRange) break;
+                            return e;
+                        };
+                        setBit(c, bitAt(o[0], i), bv) catch |e| {
+                            if (e == error.OutOfRange) break;
+                            return e;
+                        };
+                    }
+                },
+                .ffbs => {
+                    // FIND_FIRST_BIT_SET: dest := index (0 based) of the lowest set bit of src, 0 when none (sizes from the operand descriptors)
+                    const src = try getCountRef(c, o[1]);
+                    const r: u64 = if (src == 0) 0 else @ctz(src);
+                    try setSized(c, o[0], r);
+                },
                 .ld_cmp, .a_cmp, .o_cmp, .x_cmp => {
                     if (T == bool) return error.Unimplemented;
                     const x = if (@typeInfo(T) == .float) try getF(T, c, o[0]) else try getInt(T, c, o[0]);
@@ -800,8 +1153,17 @@ fn Gen(comptime op: Op, comptime tc: u8, comptime cls: u8, comptime vr: Var, com
                     if (T == bool) return error.Unimplemented;
                     const isf = @typeInfo(T) == .float;
                     if (isf and (op == .mod or op == .and_ or op == .or_ or op == .xor_)) return error.Unimplemented;
-                    const x = if (isf) try getF(T, c, o[1]) else try getInt(T, c, o[1]);
-                    const y = if (isf) try getF(T, c, o[2]) else try getInt(T, c, o[2]);
+                    const raw = comptime (op == .add or op == .sub);
+                    const x = if (isf) (if (raw) try getFraw(T, c, o[1]) else try getF(T, c, o[1])) else try getInt(T, c, o[1]);
+                    const y = if (isf) (if (raw) try getFraw(T, c, o[2]) else try getF(T, c, o[2])) else try getInt(T, c, o[2]);
+                    // float {ENO}: on the DLL the Real/LReal ADD/SUB/MUL/DIV templates leave RLO = 0 whatever the operands (verified on ctl corpus ENO_*)
+                    if (c.eno and isf) c.eno_ok = false;
+                    if (c.eno and !isf) switch (op) {
+                        .add => c.eno_ok = @addWithOverflow(x, y)[1] == 0,
+                        .sub => c.eno_ok = @subWithOverflow(x, y)[1] == 0,
+                        .mul => c.eno_ok = @mulWithOverflow(x, y)[1] == 0,
+                        else => {},
+                    };
                     const r: T = switch (op) {
                         .add => if (isf) x + y else x +% y,
                         .sub => if (isf) x - y else x -% y,
@@ -1054,6 +1416,27 @@ fn Gen(comptime op: Op, comptime tc: u8, comptime cls: u8, comptime vr: Var, com
                 .cu_iec, .cd_iec, .s_iec, .r_iec, .cv, .pv => try iecOp(T, op, c, o),
                 .crc => try crcOp(comptime if (std.mem.eql(u8, bname, "CRC16")) 16 else if (std.mem.eql(u8, bname, "CRC24")) 24 else 32, c, o),
                 .fop => try fOp(bname, c, o),
+                .addoff => unreachable,
+                .ld_ok => {
+                    // LD_OK :Real/:LReal  RLO := operand is a finite non-denormal number (exponent 0 with mantissa != 0 and exponent all-ones are NOT ok)
+                    if (@typeInfo(T) != .float) return error.Unimplemented;
+                    const U = @Int(.unsigned, @bitSizeOf(T));
+                    const bitsv = try getInt(U, c, o[0]);
+                    const mant_bits = std.math.floatMantissaBits(T);
+                    const exp_all: U = (@as(U, 1) << (@bitSizeOf(T) - 1 - mant_bits)) - 1;
+                    const e: U = (bitsv >> mant_bits) & exp_all;
+                    const mant: U = bitsv & ((@as(U, 1) << mant_bits) - 1);
+                    c.rlo = !(e == exp_all or (e == 0 and mant != 0));
+                },
+                .jmp_rng => {
+                    // JMP_CMP_IN (class 0x12): the handler's verdict "jump" is delivered in RLO (the record walker restores RLO afterwards)
+                    if (T == bool) return error.Unimplemented;
+                    const isf = @typeInfo(T) == .float;
+                    const lo = if (isf) try getF(T, c, o[0]) else try getInt(T, c, o[0]);
+                    const v = if (isf) try getF(T, c, o[1]) else try getInt(T, c, o[1]);
+                    const hi = if (isf) try getF(T, c, o[2]) else try getInt(T, c, o[2]);
+                    c.rlo = (!(lo > hi) and !(lo > v) and !(v > hi)) != (o[0].aux & 0x10 != 0);
+                },
                 .in_ => {
                     if (T == bool) return error.Unimplemented;
                     const isf = @typeInfo(T) == .float;
@@ -1150,6 +1533,7 @@ fn Gen(comptime op: Op, comptime tc: u8, comptime cls: u8, comptime vr: Var, com
 
         fn runNoType(c: *Ctx, o: []const Ref) Fault!void {
             switch (op) {
+                .jmp_bool => c.rlo = (try getBit(c, o[0])) != (o[0].aux & 0x10 != 0),
                 .ld => c.rlo = try getBit(c, o[0]),
                 .ldn => c.rlo = !(try getBit(c, o[0])),
                 .a => c.rlo = c.rlo and (try getBit(c, o[0])),
@@ -1279,7 +1663,45 @@ pub var last_unimpl: usize = 0;
 
 pub var overrides: [max_templates]?Handler = @splat(null);
 
+/// NADDR_DIRECT_GRANT (template 37): refs = size (bytes), flags (0x40000000 = write), slot word (0xa8|0xb8 class, n), bit offset into the local frame.
+/// Binds the pointer slot to local[off/8 .. off/8+size) (read-only unless the write flag is set); out of the frame: slot unbound.
+fn naddrDirect(c: *Ctx, o: []const Ref) Fault!void {
+    if (o.len < 4) return error.BadOperand;
+    const size: usize = @intCast(o[0].imm);
+    const idx: usize = slotIdxWord(@intCast(o[2].imm));
+    const first: usize = @intCast(o[3].imm / 8);
+    if (idx >= c.mem.pslots.len) return error.BadOperand;
+    if (first + size > c.mem.local.len) {
+        c.mem.pslots[idx] = .{};
+        return;
+    }
+    c.mem.pslots[idx] = .{ .data = c.mem.local[first..][0..size], .bound = true, .ro = o[1].imm & 0x40000000 == 0 };
+}
+
+/// NADDR_INDEX_GRANT (template 1123; VM EXTENSION -- the DLL refuses it with status 0x60/0): size idx hash @PC.n type off.  ASSUMPTION from how the
+/// S7-1500 OB123 uses it: bind the call-frame pointer slot to bytes [off, off+size) of instance data block `idx` of the host's z7 DB region
+/// (writable).  Missing DB / window out of range: slot unbound.  `hash`/`type` are not interpreted.
+fn naddrIndex(c: *Ctx, o: []const Ref) Fault!void {
+    if (o.len < 6) return error.BadOperand;
+    const size: usize = @intCast(o[0].imm);
+    const db: u16 = @intCast(o[1].imm);
+    const idx: usize = slotIdxCtx(o[3].off);
+    const off: usize = @intCast(o[5].imm);
+    if (idx >= c.mem.pslots.len) return error.BadOperand;
+    const d = c.mem.dbSlice(db) orelse {
+        c.mem.pslots[idx] = .{};
+        return;
+    };
+    if (off + size > d.len) {
+        c.mem.pslots[idx] = .{};
+        return;
+    }
+    c.mem.pslots[idx] = .{ .data = d[off..][0..size], .bound = true, .ro = false };
+}
+
 pub fn handlerFor(id: usize) Handler {
+    if (id == 37) return &naddrDirect;
+    if (id == 1123) return &naddrIndex;
     if (id >= max_templates) return &unimpl;
     return overrides[id] orelse table[id];
 }
@@ -1298,7 +1720,10 @@ pub const table: [max_templates]Handler = blk: {
         if (row.imm >= 0 and row.imm < max_templates) {
             t[@intCast(row.imm)] = &Gen(op, 0, 0, variant(row.name), row.name).run;
         }
+        const bool_blk = op == .fill_bool_blk or op == .move_bool_blk;
         for (row.sel) |s| {
+            // the *_BOOL_BLOCK count type is ignored by the DLL (always selector 1); the other ids belong to FILL_BLOCK/MOVE_BLOCK
+            if (bool_blk and s.code != 1) continue;
             if (s.sub.len > 0) {
                 for (s.sub) |kv| {
                     if (kv[1] < max_templates) t[kv[1]] = &Gen(op, s.code, @intCast(kv[0]), variant(row.name), row.name).run;
@@ -1312,6 +1737,7 @@ pub const table: [max_templates]Handler = blk: {
         const op = classify(row.name);
         if (op == .none) continue;
         for (row.sel3) |tr| {
+            if (op == .str_copy and tr[2] != 1016) continue; // WString variants stay unimplemented
             if (tr[2] < max_templates) t[tr[2]] = &Gen(op, @intCast(tr[0]), if (op == .rnd) @intCast(tr[1]) else 0, variant(row.name), row.name).run;
         }
     }
@@ -1319,6 +1745,21 @@ pub const table: [max_templates]Handler = blk: {
 };
 
 // ---------------------------------------------------------------- record walker
+
+/// RET handling.  false (default): a taken RET leaves the block, as the real runtime does.  true: follow the record's skip word exactly like
+/// the x86 oracle's interpreter does on the *unfinalised* stream the compile step leaves in memory (skip word = 0 / uninitialised there, so
+/// statements after a RET keep running).  The DLL-corpus tests set this; see README "RET".
+pub var ret_oracle: bool = false;
+
+/// target word index of a taken RET record at `pc` (skip word = signed 24 bit)
+pub fn retTarget(pc: usize, skip_word: u32) usize {
+    const d: i32 = @as(i32, @bitCast(skip_word << 8)) >> 8;
+    const t: i64 = @as(i64, @intCast(pc)) + 4 + d + 1;
+    return if (t < 0) std.math.maxInt(usize) else @intCast(t);
+}
+
+/// debug: print every executed record (mc7run --trace)
+pub var trace: bool = false;
 
 pub const Program = struct {
     words: []const u32,
@@ -1334,11 +1775,15 @@ pub fn run(p: Program, c: *Ctx, max_steps: u64) Result {
     while (true) {
         steps += 1;
         if (steps > max_steps) return .{ .rlo = c.rlo, .fault = error.StepLimit, .steps = steps };
+        if (pc >= p.words.len) return .{ .rlo = c.rlo, .steps = steps };
         const w = p.words[pc];
         const cls = w >> 24;
+        if (trace) std.debug.print("pc {d} w {x} rlo {}\n", .{ pc, w, c.rlo });
         switch (cls) {
-            0x03 => return .{ .rlo = c.rlo, .steps = steps },
-            0x05, 0x06, 0x0b, 0x0c, 0x12 => {
+            0x03, 0x01 => return .{ .rlo = c.rlo, .steps = steps },
+            0x00 => pc += 2, // interpreter: class 0 skips two words (reached when a RET's pc+5 lands in a slot word)
+            0x02, 0x04 => pc += 1,
+            0x05, 0x06, 0x08, 0x09, 0x0b, 0x0c, 0x0d, 0x0e, 0x12 => {
                 const id_at: usize = switch (cls) {
                     0x05 => pc + 3,
                     else => pc + 2,
@@ -1347,34 +1792,75 @@ pub fn run(p: Program, c: *Ctx, max_steps: u64) Result {
                 const id = p.words[id_at];
                 const slot = id_at + 1 + slot_rel / 4;
                 const boff = p.words[slot];
-                const lead: usize = if (cls == 0x12 or cls == 0x0c) 1 else 0;
                 const blob = p.blobs[boff..];
+                if ((cls == 0x0c or cls == 0x0d or cls == 0x0e) and (id == 987 or id == 988)) {
+                    // JMP_IN / JMP_OUT (class 0x0c/0x0d like backward jumps, different template): subroutine-style jump with a stored return address
+                    const nj = parseBlob(blob, if (id == 987) 2 else 0, &refs);
+                    _ = nj;
+                    if (id == 987) {
+                        const take = jinStep(c, @intCast(cls), refs[0..1], blob[1]) catch |e| return .{ .rlo = c.rlo, .fault = e, .steps = steps };
+                        pc = if (take) blob[0] else pc + 3;
+                    } else {
+                        const t = joutStep(c, @intCast(cls), refs[0..1], p.words.len) catch |e| return .{ .rlo = c.rlo, .fault = e, .steps = steps };
+                        pc = if (t) |w2| w2 else pc + 3;
+                    }
+                    continue;
+                }
+                if (cls == 0x0d or cls == 0x0e) {
+                    // conditional backward jump: taken when RLO (0x0d) / !RLO (0x0e); same [pad][sac, target] blob as 0x0c
+                    if (c.rlo == (cls == 0x0d)) {
+                        c.loops += 1;
+                        pc = blob[1];
+                    } else pc += 3;
+                    continue;
+                }
+                if (cls == 0x0c) {
+                    // loop-guard blob (DLL layout): [sac, absolute target] (template 977); no operands
+                    c.loops += 1;
+                    pc = blob[1];
+                    continue;
+                }
+                const lead: usize = if (cls == 0x12) 1 else 0;
                 const n = parseBlob(blob, lead, &refs);
                 c.xdesc = blob[lead + 2];
+                c.eno = blob[lead + 1] & 0x80000000 != 0;
                 if (cls == 0x05) {
                     // S_BOOL / R_BOOL style conditional call: handler decides
                 }
                 if (id >= max_templates) return .{ .rlo = c.rlo, .fault = error.Unimplemented, .steps = steps };
                 const handler = handlerFor(id);
                 if (cls == 0x0b) {
-                    // RET_RLO (817): return keeping RLO.  RET (816): return with RLO cleared (corpus: m_ret).
-                    if (id != 817) c.rlo = false;
-                    return .{ .rlo = c.rlo, .steps = steps };
+                    // RET (template 816): hdr bit27 = conditional, bit28 = the RLO value for which it does NOT return; otherwise RLO := operand
+                    // and the interpreter continues at pc+4+signext24(skip word)+1 (it only ends the block when that lands past the stream).
+                    // RET_RLO (817) keeps RLO.  (Verified against the DLL on B06: the chunked stream keeps executing after a RET.)
+                    const hdr = blob[1];
+                    const taken = id == 817 or hdr & 0x8000000 == 0 or c.rlo != ((hdr >> 28) & 1 != 0);
+                    if (taken) {
+                        if (id != 817) retOperand(c, refs[0..n]);
+                        const tgt = if (ret_oracle) retTarget(pc, p.words[pc + 3]) else std.math.maxInt(usize);
+                        if (tgt >= p.words.len) return .{ .rlo = c.rlo, .steps = steps };
+                        pc = tgt;
+                    } else pc += 4;
+                    continue;
                 }
                 if (cls == 0x12) {
-                    // compare-and-jump: handler sets RLO; jump when RLO
+                    // compare-and-jump (JMP_BOOL / JMP_CMP / JMP_CMP_IN): the DLL handler returns the target or 0 and never touches RLO;
+                    // here the handler reports "jump" in RLO and the previous RLO is restored
                     const target = blob[0];
-                    handler(c, refs[0..n]) catch |e| { if (e == error.Unimplemented) last_unimpl = id; return .{ .rlo = c.rlo, .fault = e, .steps = steps }; };
-                    pc = if (c.rlo) target else pc + 3;
+                    const saved = c.rlo;
+                    invoke(handler, c, refs[0..n]) catch |e| { if (e == error.Unimplemented) last_unimpl = id; return .{ .rlo = c.rlo, .fault = e, .steps = steps }; };
+                    const taken = c.rlo;
+                    c.rlo = saved;
+                    pc = if (taken) target else pc + 3;
                     continue;
                 }
-                if (cls == 0x0c) {
-                    c.loops += 1;
-                    pc = blob[0];
-                    continue;
-                }
-                handler(c, refs[0..n]) catch |e| { if (e == error.Unimplemented) last_unimpl = id; return .{ .rlo = c.rlo, .fault = e, .steps = steps }; };
-                pc += if (cls == 0x05) 4 else 3;
+                invoke(handler, c, refs[0..n]) catch |e| { if (e == error.Unimplemented) last_unimpl = id; return .{ .rlo = c.rlo, .fault = e, .steps = steps }; };
+                pc += if (cls == 0x05 or cls == 0x08 or cls == 0x09) 4 else 3;
+            },
+            0x0a => {
+                // CALL_FRAME_CLEAR: [cls|sac, 107], no operand blob
+                invoke(handlerFor(p.words[pc + 1]), c, refs[0..0]) catch |e| return .{ .rlo = c.rlo, .fault = e, .steps = steps };
+                pc += 2;
             },
             0x0f => pc = p.words[pc + 1],
             0x10 => pc = if (c.rlo) p.words[pc + 1] else pc + 2,

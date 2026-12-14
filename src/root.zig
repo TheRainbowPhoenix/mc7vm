@@ -9,3 +9,4 @@ pub const backend = @import("backend.zig");
 pub const x64 = @import("x64.zig");
 pub const xmath = @import("xmath.zig");
 pub const prog = @import("prog.zig");
+pub const calls = @import("calls.zig");

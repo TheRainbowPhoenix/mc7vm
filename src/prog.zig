@@ -5,14 +5,19 @@
 //! is one `backend.Module` (code + constants) followed by a terminator that is evaluated HERE from the status the VM
 //! left behind (RLO, BR, OV, OS): fall through, jump (always / RLO / !RLO / BR / OV / OS and negations), return, or call
 //! another block.  Calls allocate the callee's local frame (%L, zeroed), copy parameters in, set the DI register to the
-//! callee's instance DB, run, and copy results out.  Block data lives in data blocks (areas 0x84 DB / 0x85 DI of the z7
-//! flat image) exactly like a real PLC; %L holds temporaries.  Everything below is host-independent: the package is a JSON
+//! callee's instance DB to pointer slot @PB.4, run, and copy results out.  Block data is reached the way the real VPLC does
+//! it: through pointer-slot operands `[@PB.4 + bitoff]` (there are NO direct DB/DI operands in the DLL); %L / @SL hold temporaries.
+//!
+//! EVIDENCE TIER: the node/jump/copy-list linking is a HOST-LEVEL scheduler, not the DLL's CALL_INDEX / ADDOFF_GRANT / CALL_EXECUTE
+//! machinery (not reproduced yet).  Conditional jumps on BR / OV / OS do NOT exist in the VPLC (JMP_STW is absent from its template
+//! tables): those terminator conditions are a PYTHON-VM EXTENSION kept only for packages that come from the Python toolchain.  Everything below is host-independent: the package is a JSON
 //! file produced by python/pkgbuild.py (or by hand), and `mc7plc` (src/plc_main.zig) runs it cyclically with no Python.
 const std = @import("std");
 const backend = @import("backend.zig");
 const vm = @import("vm.zig");
 const mem = @import("mem.zig");
 
+/// br/nbr/ov/nov/os/nos are Python-VM extensions (no VPLC equivalent); always/rlo/nrlo map to JMP / JMP_BOOL.
 pub const Cond = enum { always, rlo, nrlo, br, nbr, ov, nov, os, nos };
 
 pub const Addr = struct {
@@ -158,15 +163,17 @@ pub const Program = struct {
         defer self.depth -= 1;
         const blk = self.blocks[bi];
         const saved_local = self.mem.local;
-        const saved_di = self.mem.di_reg;
-        const saved_db = self.mem.db_reg;
+        const saved_pb4 = self.mem.pslots[4];
+        const saved_pb5 = self.mem.pslots[5];
         defer {
-            self.mem.db_reg = saved_db;
             self.mem.local = saved_local;
-            self.mem.di_reg = saved_di;
+            self.mem.pslots[4] = saved_pb4;
+            self.mem.pslots[5] = saved_pb5;
         }
         self.mem.local = frame;
-        self.mem.di_reg = di;
+        // HOST-LEVEL block linking (not the DLL's CALL_INDEX machinery, which is not reproduced yet): the block's instance DB
+        // is bound to pointer slot @PB.4 and an optional per-node DB to @PB.5 -- the only way the real VPLC reaches block data.
+        self.bindDb(4, di);
         var fl = Flags{};
         var rlo = rlo_in;
         var i: u32 = 0;
@@ -176,7 +183,7 @@ pub const Program = struct {
             if (hops > 4_000_000) return error.HopLimit;
             const node = &blk.nodes[i];
             self.stat.nodes += 1;
-            if (node.db >= 0) self.mem.db_reg = @intCast(node.db);
+            if (node.db >= 0) self.bindDb(5, @intCast(node.db));
             if (node.mod) |*m| {
                 var ctx = vm.Ctx{ .mem = &self.mem, .rlo = rlo, .br = fl.br, .ov = fl.ov, .os = fl.os };
                 const r = m.run(&ctx, 50_000_000);
@@ -212,7 +219,7 @@ pub const Program = struct {
                     const mark = self.sp;
                     defer self.sp = mark;
                     const cf = try self.allocFrame(callee.frame);
-                    const cdi: u16 = if (c.di < 0) self.mem.di_reg else @intCast(c.di);
+                    const cdi: u16 = if (c.di < 0) di else @intCast(c.di);
                     for (c.cin) |cp| try self.copy(cp, frame, di, cf, cdi);
                     self.stat.calls += 1;
                     const r = try self.exec(c.callee, cf, cdi, rlo);
@@ -220,11 +227,15 @@ pub const Program = struct {
                     // after a call: BR = the callee's ENO; OV/OS of the caller are kept (the callee ran with fresh flags)
                     fl.br = r.br;
                     self.mem.local = frame;
-                    self.mem.di_reg = di;
+                    self.bindDb(4, di);
                 },
             }
         }
         return .{ .rlo = rlo, .br = fl.br };
+    }
+
+    fn bindDb(self: *Program, slot: u8, num: u16) void {
+        if (self.mem.dbSlice(num)) |d| self.mem.bindSlot(false, slot, d, false) else self.mem.unbindSlot(false, slot);
     }
 
     fn resolve(self: *Program, ad: Addr, local: []u8, di: u16, n: u32) Error![]u8 {
@@ -234,10 +245,7 @@ pub const Program = struct {
             if (std.mem.eql(u8, ad.a, "Q")) break :blk self.mem.output;
             if (std.mem.eql(u8, ad.a, "M")) break :blk self.mem.merker;
             const num: u16 = if (std.mem.eql(u8, ad.a, "DI")) di else @intCast(ad.db);
-            const saved = self.mem.db_reg;
-            self.mem.db_reg = num;
-            defer self.mem.db_reg = saved;
-            break :blk self.mem.area(0x84) orelse return error.BadAddr;
+            break :blk self.mem.dbSlice(num) orelse return error.BadAddr;
         };
         if (@as(usize, ad.off) + n > s.len) return error.BadAddr;
         return s[ad.off..][0..n];

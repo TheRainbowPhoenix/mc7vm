@@ -1,6 +1,8 @@
 # -*- coding: ascii -*-
-"""Executor tests: DB/DI operands, BR/OV/OS jumps, calls between blocks.  Expected values are hand-derived (not
-DLL-recorded: the DLL corpus has no OV/OS/BR cases and no block calls) -- see README evidence tiers."""
+"""Executor tests: pointer-slot data access ([@PB.4 + bit] = instance DB, [@PB.5 + bit] = the node's opened DB; the only block-data
+form the VPLC has), host-level block calls, and BR/OV/OS jumps.  Expected values are hand-derived (not DLL-recorded).
+EVIDENCE TIER: BR/OV/OS jumps (JMP_STW) and the copy-list calls are PYTHON-VM / host-scheduler constructs -- the VPLC has neither
+(no JMP_STW templates; calls are CALL_INDEX/ADDOFF_GRANT/CALL_EXECUTE, not reproduced yet)."""
 import os, sys, struct
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, '..', 'python'))
@@ -10,9 +12,9 @@ from zymatik.mc7plus.ir import PlusStatement as S, PlusOperator as OP, OperandTy
 
 lib = mc7vm.load()
 BLK = ir.BlockIR(name='t', kind='FC')
-def DB(t, off, db):
-    g = GlobalAddress(optype=t, area=Range.Data, byte=off, bit=0); g.db = db; return g
-def DI(t, off): return GlobalAddress(optype=t, area=Range.XData, byte=off, bit=0)
+from zymatik.mc7plus.ir import NativePointerOffset
+def DB(t, off, db=None): return NativePointerOffset(optype=t, scope_name='block', index=5, offset_bits=off * 8)   # node's opened DB
+def DI(t, off): return NativePointerOffset(optype=t, scope_name='block', index=4, offset_bits=off * 8)           # instance DB
 def L(t, off): return LocalAddress(optype=t, byte=off, bit=0)
 def K(t, v): return Constant(value=v, optype=t, scope=Scope.Constant)
 import copy as _cp
@@ -42,16 +44,16 @@ for backend in ('x64', 'threaded', 'predecoded'):
     print('--- backend', backend)
     img = mc7vm.Z7Image.anon(max_dbs=16)
 
-    # 1. DB operands: OPN DB5; DBD0 := DBD0 + 7;  DBD8 := DBD0 ; also DB5 -> M
+    # 1. pointer-slot operands over the opened DB: OPN DB5; DBD0 := DBD0 + 7;  DBD8 := DBD0 ; also DB5 -> M
     img.put('i', 'DB', 0, 35, 5)
     pk = P.Package('db', main='OB1')
-    pk.add_block('OB1', [add(T.DInt, DB(T.DInt, 0, 5), K(T.DInt, 7), DB(T.DInt, 4, 5)), mv(T.DInt, DB(T.DInt, 4, 5), DB(T.DInt, 8, 5)),
-                         mv(T.DInt, DB(T.DInt, 0, 6), DB(T.DInt, 12, 5))], template=BLK)
+    pk.add_block('OB1', [P.Open(5), add(T.DInt, DB(T.DInt, 0), K(T.DInt, 7), DB(T.DInt, 4)), mv(T.DInt, DB(T.DInt, 4), DB(T.DInt, 8)),
+                         P.Open(6), mv(T.DInt, DB(T.DInt, 0), L(T.DInt, 0x20)), P.Open(5), mv(T.DInt, L(T.DInt, 0x20), DB(T.DInt, 12))], template=BLK)
     img.put('i', 'DB', 0, 1234, 6)
     run(pk, img, backend)
     check('DB5.DBD4 = DBD0+7', img.get('i', 'DB', 4, 5), 42)
     check('DB5.DBD8 = DBD4 (DB->DB move)', img.get('i', 'DB', 8, 5), 42)
-    check('absolute DB6.DBD0 -> DB5.DBD12 (cross-DB move)', img.get('i', 'DB', 12, 5), 1234)
+    check('DB6.DBD0 -> DB5.DBD12 (cross-DB move via %L)', img.get('i', 'DB', 12, 5), 1234)
 
     # 2. DI operands + call with copy_in / copy_out + per-call fresh frame; callee instance DBs differ
     callee = [mv(T.DInt, L(T.DInt, 0), DI(T.DInt, 0)),           # DI.0 := in (copied into %L0)
@@ -69,9 +71,9 @@ for backend in ('x64', 'threaded', 'predecoded'):
     check('copy_out to caller DB9.4/DB9.8', (img.get('i', 'DB', 4, 9), img.get('i', 'DB', 8, 9)), (15, 15))
     check('executor reports 3 nodes/ 2 calls per scan', (st.calls,), (2,))
 
-    # 3. OV / OS / BR jumps: DIV by zero -> OV,OS set, BR cleared
+    # 3. [PYTHON-VM EXTENSION, not in the VPLC] OV / OS / BR jumps: DIV by zero -> OV,OS set, BR cleared
     def flagprog(cond, neg=False, pre=()):
-        body = list(pre) + [div(T.DInt, K(T.DInt, 10), L(T.DInt, 0), L(T.DInt, 4)),   # L0 = 0 -> division by zero
+        body = [P.Open(3)] + list(pre) + [div(T.DInt, K(T.DInt, 10), L(T.DInt, 0), L(T.DInt, 4)),   # L0 = 0 -> division by zero
                             jmp(cond, 'HIT', neg), mv(T.DInt, K(T.DInt, 1), DB(T.DInt, 0, 3)), ret(),
                             lbl('HIT'), mv(T.DInt, K(T.DInt, 2), DB(T.DInt, 0, 3))]
         q = P.Package('f', main='OB1'); q.add_block('OB1', body, template=BLK); return q
@@ -81,7 +83,7 @@ for backend in ('x64', 'threaded', 'predecoded'):
         check('JMP_STW %s after DIV by 0 -> DB3.0 == %d' % (nm, want), img.get('i', 'DB', 0, 3), want)
     # no fault: DIV 10/2 leaves flags at default (BR=1, OV=OS=0)
     q = P.Package('g', main='OB1')
-    q.add_block('OB1', [mv(T.DInt, K(T.DInt, 2), L(T.DInt, 0)), div(T.DInt, K(T.DInt, 10), L(T.DInt, 0), DB(T.DInt, 4, 3)),
+    q.add_block('OB1', [P.Open(3), mv(T.DInt, K(T.DInt, 2), L(T.DInt, 0)), div(T.DInt, K(T.DInt, 10), L(T.DInt, 0), DB(T.DInt, 4, 3)),
                         jmp(Condition.OV, 'HIT'), jmp(Condition.BR, 'OK'), mv(T.DInt, K(T.DInt, 9), DB(T.DInt, 0, 3)), ret(),
                         lbl('HIT'), mv(T.DInt, K(T.DInt, 2), DB(T.DInt, 0, 3)), ret(),
                         lbl('OK'), mv(T.DInt, K(T.DInt, 3), DB(T.DInt, 0, 3))], template=BLK)
@@ -91,7 +93,7 @@ for backend in ('x64', 'threaded', 'predecoded'):
     # 4. flag isolation across a call: callee overflow does not leak OV into the caller; BR = callee's ENO
     q = P.Package('h', main='OB1')
     q.add_block('BAD', [div(T.DInt, K(T.DInt, 1), L(T.DInt, 0), L(T.DInt, 4))], frame=0x20, template=BLK)
-    q.add_block('OB1', [P.Call('BAD'), jmp(Condition.OV, 'LEAK'), jmp(Condition.NOT_BR, 'ENO0'),
+    q.add_block('OB1', [P.Open(3), P.Call('BAD'), jmp(Condition.OV, 'LEAK'), jmp(Condition.NOT_BR, 'ENO0'),
                         mv(T.DInt, K(T.DInt, 7), DB(T.DInt, 0, 3)), ret(),
                         lbl('LEAK'), mv(T.DInt, K(T.DInt, 8), DB(T.DInt, 0, 3)), ret(),
                         lbl('ENO0'), mv(T.DInt, K(T.DInt, 9), DB(T.DInt, 0, 3))], template=BLK)
@@ -100,7 +102,7 @@ for backend in ('x64', 'threaded', 'predecoded'):
 
     # 5. loop with a backward jump on RLO (counter in DB): while (c < 1000) c += 1   (also exercises node hopping speed)
     q = P.Package('loop', main='OB1')
-    q.add_block('OB1', [lbl('TOP'), add(T.DInt, DB(T.DInt, 0, 4), K(T.DInt, 1), DB(T.DInt, 0, 4)),
+    q.add_block('OB1', [P.Open(4), lbl('TOP'), add(T.DInt, DB(T.DInt, 0, 4), K(T.DInt, 1), DB(T.DInt, 0, 4)),
                         S(op=OP.LD_CMP, operands=[DB(T.DInt, 0, 4), K(T.DInt, 1000)], types=[T.DInt], statement_condition=Condition.LT),
                         S(op=OP.JMP, operands=[Label(name='TOP')], cond=True)], template=BLK)
     img.put('i', 'DB', 0, 0, 4); st = run(q, img, backend)

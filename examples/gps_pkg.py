@@ -1,8 +1,8 @@
 # -*- coding: ascii -*-
 """Build the standalone GPS->UTM PLC program package.
 
-  FB_GPS_UTM   the ST_GPS_UTM function block compiled by Zymatik; its static/in/out members live in the INSTANCE DB
-               (DI area, instance DB 1), compiler temporaries in %L - like a real FB.
+  FB_GPS_UTM   the ST_GPS_UTM function block compiled by Zymatik; its static/in/out members live in the INSTANCE DB, reached
+               like the real compiler does: `[@PB.4 + bitoff]` (pointer slot @PB.4 bound to instance DB 1); temporaries in %L.
   OB1          the cyclic organization block: copies the entry latitude / longitude from the HMI table DB10 into the FB
                instance, calls the FB (DI = DB1), copies easting / northing / zone back to DB10.
 
@@ -19,7 +19,7 @@ sys.path.insert(0, os.path.join(ZYM, 'tools', 'x86_oracle'))
 import pkgbuild as P
 import utm_diff as U
 from zymatik.mc7plus import ir
-from zymatik.mc7plus.ir import GlobalAddress, LocalAddress, Range
+from zymatik.mc7plus.ir import NativePointerOffset, LocalAddress
 
 TABLE_DB, INST_DB = 10, 1
 LAT, LON, EAST, NORTH, ZONE = 0, 8, 16, 24, 32
@@ -37,7 +37,8 @@ def build(cycle_us=1000):
                 key = (o.section, o.name) if (o.section, o.name) in b.frame_offsets else o.name
                 byte = b.frame_offsets[key][0]
                 off[o.name] = byte
-                o = GlobalAddress(optype=o.optype, area=Range.XData, byte=byte, bit=0)   # instance DB
+                # instance data = real VPLC form: indirect access through pointer slot @PB.4 (bound to the instance DB), bit offset
+                o = NativePointerOffset(optype=o.optype, scope_name='block', index=4, offset_bits=byte * 8)
             elif isinstance(o, ir.NativeDirect):
                 w = 8 if o.pool == 'lreal' else 4
                 o = LocalAddress(optype=o.optype, byte=U.TEMP_BASE[o.pool] + w * o.index, bit=0)

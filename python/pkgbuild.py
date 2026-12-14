@@ -7,7 +7,7 @@
     pk.save('gps.json')
 
 Control flow is cut at LABEL / JMP / JMP_STW / RET / Call into basic blocks ("nodes"); the executor takes the branch from
-the status the VM left (RLO, BR, OV, OS).  Pseudo statements: Open(db) = OPN DB, Call(...) = explicit call descriptor
+the status the VM left (RLO; BR/OV/OS jump conditions are a Python-VM extension - JMP_STW does not exist in the VPLC).  Pseudo statements: Open(db) = bind DB n to @PB.5 (host), Call(...) = explicit call descriptor
 (Zymatik's own CALL IR carries the parameter wiring only as a sidecar, so the glue states it explicitly).
 
 Address specs for Call copies: ('L', off) ('I'|'Q'|'M', off) ('DB', db, off) ('DI', off).
@@ -25,7 +25,7 @@ NEG = {'rlo': 'nrlo', 'nrlo': 'rlo', 'br': 'nbr', 'nbr': 'br', 'ov': 'nov', 'nov
 
 
 class Open:
-    """OPN DB n: sets the DB register for the following code (areas DB / %DBx)."""
+    """Host-level: binds data block `db` to pointer slot @PB.5 for the following code (operands `[@PB.5 + bitoff]`).  The VPLC has no DB register / OPN DB."""
     def __init__(self, db): self.db = db
 
 

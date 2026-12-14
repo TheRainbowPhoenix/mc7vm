@@ -63,19 +63,41 @@ fn compareProgram(a: std.mem.Allocator, obj: std.json.ObjectMap, rep: *Report, v
     };
     var prog = decode.decodeAll(a, code, cst) catch return;
     defer prog.deinit(a);
+    // callee table the DLL compiled against (call-sequence corpus): explicit `table` [kind, id, hash] entries, or `kinds` per CALL_INDEX index
+    var cal: std.ArrayList(compile.Callee) = .empty;
+    defer cal.deinit(a);
+    compile.callees = null;
+    defer compile.callees = null;
+    if (obj.get("table")) |t| {
+        for (t.array.items) |e| try cal.append(a, .{ .kind = @intCast(e.array.items[0].integer), .id = @intCast(e.array.items[1].integer), .hash = @intCast(e.array.items[2].integer) });
+        compile.callees = cal.items;
+    } else if (obj.get("kinds")) |ks| {
+        for (ks.array.items, 0..) |k, i| try cal.append(a, .{ .kind = @intCast(k.integer), .id = @intCast(i + 1), .hash = 0 });
+        for (prog.stmts) |st| if (std.mem.eql(u8, decode.opName(st.op), "CALL_INDEX")) {
+            const o = prog.ops(st);
+            cal.items[@intCast(o[0].value)].hash = @truncate(o[1].value);
+        };
+        compile.callees = cal.items;
+    }
+    compile.record_keys = true;
     var c = try compile.compile(a, &prog, code.len);
     defer c.deinit(a);
     const name = if (obj.get("op")) |o| o.string else obj.get("prog").?.string;
     if (want_status != 0) {
-        if (c.status.code != 0) rep.status_agree += 1 else rep.status_disagree += 1;
+        if (verbose and want_status != 99 and c.status.code == 0) std.debug.print("VERD|{s}|{d}|{d}\n", .{ compile.last_key[0..compile.last_key_len], want_status, obj.get("detail").?.integer });
+        if (c.status.code != 0) rep.status_agree += 1 else {
+            rep.status_disagree += 1;
+            if (verbose) std.debug.print("DIS {s} dll {d}/{d} code {s}\n", .{ name, want_status, obj.get("detail").?.integer, obj.get("code").?.string });
+        }
         return;
     }
     if (c.status.code != 0) {
         rep.accept_bad += 1;
-        if (verbose and rep.accept_bad < 12) std.debug.print("REJECT {s}: status {d}/{d} op {s} (dll accepted)\n", .{ name, c.status.code, c.status.detail, @tagName(@as(mc7vm_enc.Op, @enumFromInt(c.fail_op))) });
+        if (verbose and rep.accept_bad < 200) std.debug.print("REJECT {s}: status {d}/{d} op {s} (dll accepted)\n", .{ name, c.status.code, c.status.detail, @tagName(@as(mc7vm_enc.Op, @enumFromInt(c.fail_op))) });
         return;
     }
     rep.accepted += 1;
+    if (verbose) std.debug.print("ACC|{s}\n", .{compile.last_key[0..compile.last_key_len]});
     const stream = try jsonU32s(obj.get("stream").?, a);
     defer a.free(stream);
     const first: u32 = @intCast(obj.get("first").?.integer);
@@ -121,7 +143,7 @@ fn compareProgram(a: std.mem.Allocator, obj: std.json.ObjectMap, rep: *Report, v
                 if (((aw << 24) | (rel % 0x200)) == got) continue;
             }
             bb = true;
-            if (false) std.debug.print("BLOB {s} word {d}: want {x:0>8} got {x:0>8}\n", .{ name, idx, want, got });
+            if (verbose) std.debug.print("BLOB {s} word {d}: want {x:0>8} got {x:0>8}\n", .{ name, idx, want, got });
             break;
         }
     }
@@ -148,12 +170,45 @@ fn runCorpus(comptime data: []const u8, label: []const u8) !void {
 }
 
 test "compile ops corpus vs DLL record streams" {
+    compile.strict_dll = true; // DLL-faithful: the VM-extension ops are off
+    defer compile.strict_dll = false;
     try runCorpus(@embedFile("data/ops_corpus.jsonl"), "ops");
 }
 
+test "compile HOLD-OUT corpus (operand forms the verdict table was not recorded from) vs DLL" {
+    compile.strict_dll = true; // DLL-faithful: the VM-extension ops are off
+    defer compile.strict_dll = false;
+    try runCorpus(@embedFile("data/holdout_corpus.jsonl"), "holdout");
+}
+
+test "compile call sequences (CALL_INDEX / CALL_EXECUTE / CALL_FRAME_CLEAR, @SC / @PC) vs DLL with a callee table" {
+    compile.strict_dll = true; // DLL-faithful: the VM-extension ops are off
+    defer compile.strict_dll = false;
+    try runCorpus(@embedFile("data/calls_corpus.jsonl"), "calls");
+    try runCorpus(@embedFile("data/naddr_corpus.jsonl"), "naddr");
+}
+
 test "compile whole programs vs DLL record streams" {
+    compile.strict_dll = true; // DLL-faithful: the VM-extension ops are off
+    defer compile.strict_dll = false;
     compile.debug = true;
     defer compile.debug = false;
     try runCorpus(@embedFile("data/progs_corpus.jsonl"), "progs");
+    try runCorpus(@embedFile("data/strs_corpus.jsonl"), "strs");
+    try runCorpus(@embedFile("data/cstrs_corpus.jsonl"), "cstrs");
+    try runCorpus(@embedFile("data/gps_whole_corpus.jsonl"), "gps_whole");
     try runCorpus(@embedFile("data/bins_corpus.jsonl"), "bins");
 }
+
+
+
+
+
+
+
+
+
+
+
+
+
