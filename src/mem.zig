@@ -20,6 +20,11 @@ pub const Memory = struct {
     output: []u8 = &.{},
     merker: []u8 = &.{},
     local: []u8 = &.{},
+    /// z7 data-block region (flat image from `z7.db_start`, DB n = dbs[n*65536 ..][0..65536]) and the two DB registers:
+    /// wire area 0x84 = the DB register (S7 `DB`), 0x85 = the instance-DB register (S7 `DI`).  Set per block by the caller / program executor.
+    dbs: []u8 = &.{},
+    db_reg: u16 = 0,
+    di_reg: u16 = 0,
     /// optional host hook for areas the VM does not own (data blocks, peripherals): returns a slice or null
     host: ?*const fn (ctx: ?*anyopaque, area: u8) ?[]u8 = null,
     host_ctx: ?*anyopaque = null,
@@ -27,14 +32,23 @@ pub const Memory = struct {
     /// F_GET_DSIG / F_MUL / F_CMP / F_SR / F_TRMOVE_BLOCK).  Persists across runs like the DLL's per-thread context.
     f_ctx: [0x80]u8 = @splat(0),
 
-    pub fn area(self: *Memory, a: u8) ?[]u8 {
+    /// Area codes: 0x81 I, 0x82 Q, 0x83 M, 0x84 DB register, 0x85 DI register, 0x86 %L, 0x1000+n = absolute DB n (DBPI access).
+    pub fn area(self: *Memory, a: u16) ?[]u8 {
         return switch (a) {
             0x81 => self.input,
             0x82 => self.output,
             0x83 => self.merker,
             0x86 => self.local,
-            else => if (self.host) |h| h(self.host_ctx, a) else null,
+            0x84 => self.dbSlice(self.db_reg),
+            0x85 => self.dbSlice(self.di_reg),
+            else => if (a >= 0x1000) self.dbSlice(a - 0x1000) else if (a < 0x100) (if (self.host) |h| h(self.host_ctx, @truncate(a)) else null) else null,
         };
+    }
+
+    fn dbSlice(self: *Memory, n: u16) ?[]u8 {
+        const lo = @as(usize, n) * z7.db_size;
+        if (lo + z7.db_size > self.dbs.len) return null;
+        return self.dbs[lo..][0..z7.db_size];
     }
 
     /// Build a memory view over a z7 flat image (must be at least `z7.db_start` bytes).
@@ -44,6 +58,7 @@ pub const Memory = struct {
             .output = flat[z7.outputs..][0..z7.area_size],
             .merker = flat[z7.merkers..][0..z7.area_size],
             .local = local,
+            .dbs = if (flat.len > z7.db_start) flat[z7.db_start..] else &.{},
         };
     }
 };

@@ -3,6 +3,7 @@ comptime {
     _ = @import("compile_test.zig");
     _ = @import("exec_test.zig");
     _ = @import("integration_test.zig");
+    _ = @import("prog_test.zig");
 }
 
 test { _ = @import("mc7vm").xmath; }

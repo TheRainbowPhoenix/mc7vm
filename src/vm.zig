@@ -22,7 +22,7 @@ pub const Result = struct {
 /// Operand reference decoded from an operand blob.
 pub const Ref = struct {
     kind: enum { bit, mem, imm } = .mem,
-    area: u8 = 0,
+    area: u16 = 0, // see Memory.area
     off: u32 = 0, // byte offset (mem) or bit address (bit)
     size: u8 = 0, // bytes
     imm: u64 = 0,
@@ -41,6 +41,12 @@ pub const Ctx = struct {
     xdesc: u32 = 0,
     /// remaining step budget (native backend)
     budget: u64 = std.math.maxInt(u64),
+    /// Status-word bits.  NOT observable on the reference DLL (its templates never raise OV/OS in the corpus), so these
+    /// follow the Python VM / S7 semantics: OV+OS (OS sticky) and BR=false on division by zero, OV+OS on float domain
+    /// errors (SQRT<0, LN<=0, ASIN/ACOS outside [-1,1], EXP overflow).  Carried across basic blocks by the program executor.
+    br: bool = true,
+    ov: bool = false,
+    os: bool = false,
 };
 
 pub const Handler = *const fn (*Ctx, []const Ref) Fault!void;
@@ -84,6 +90,20 @@ pub fn parseBlob(blob: []const u32, lead: usize, out: []Ref) usize {
                 r.off = p & 0xffffff;
                 r.size = d & 15;
             },
+            0x6 => {
+                // absolute DB access (DBPI): payload = byte offset / bit address, next word = DB number
+                const dbn: u16 = @truncate(blob[pi]);
+                pi += 1;
+                r.area = 0x1000 + dbn;
+                if (d & 15 == 0) {
+                    r.kind = .bit;
+                    r.off = p;
+                } else {
+                    r.kind = .mem;
+                    r.off = p;
+                    r.size = d & 15;
+                }
+            },
             0x4 => {
                 r.kind = .mem;
                 r.area = 0x86;
@@ -117,8 +137,18 @@ pub fn parseBlob(blob: []const u32, lead: usize, out: []Ref) usize {
     return n;
 }
 
-inline fn areaSlice(c: *Ctx, area: u8) ![]u8 {
+inline fn areaSlice(c: *Ctx, area: u16) ![]u8 {
     return c.mem.area(area) orelse error.BadOperand;
+}
+
+inline fn flagOv(c: *Ctx) void {
+    c.ov = true;
+    c.os = true;
+}
+inline fn flagDiv0(c: *Ctx) void {
+    c.ov = true;
+    c.os = true;
+    c.br = false;
 }
 
 fn getBit(c: *Ctx, r: Ref) Fault!bool {
@@ -776,9 +806,13 @@ fn Gen(comptime op: Op, comptime tc: u8, comptime cls: u8, comptime vr: Var, com
                         .add => if (isf) x + y else x +% y,
                         .sub => if (isf) x - y else x -% y,
                         .mul => if (isf) x * y else x *% y,
-                        .div => if (isf) x / y else blk: {
+                        .div => if (isf) blk: {
+                            if (y == 0) flagDiv0(c);
+                            break :blk x / y;
+                        } else blk: {
                             if (y == 0) {
                                 c.err |= 1;
+                                flagDiv0(c);
                                 break :blk 0;
                             }
                             if (@typeInfo(T).int.signedness == .signed and x == std.math.minInt(T) and y == -1) break :blk x;
@@ -787,6 +821,7 @@ fn Gen(comptime op: Op, comptime tc: u8, comptime cls: u8, comptime vr: Var, com
                         .mod => blk: {
                             if (y == 0) {
                                 c.err |= 1;
+                                flagDiv0(c);
                                 break :blk 0;
                             }
                             if (@typeInfo(T).int.signedness == .signed and y == -1) break :blk 0;
@@ -889,13 +924,18 @@ fn Gen(comptime op: Op, comptime tc: u8, comptime cls: u8, comptime vr: Var, com
                     const nn: T = -std.math.nan(T);
                     var r: T = undefined;
                     if (comptime std.mem.eql(u8, bname, "SQRT")) {
+                        if (x < 0) flagOv(c);
                         r = if (x < 0) (if (T == f64) nn else std.math.nan(T)) else @sqrt(x);
                     } else if (comptime std.mem.eql(u8, bname, "SQR")) {
                         r = x * x;
                     } else if (comptime std.mem.eql(u8, bname, "LOGN")) {
+                        if (x == x and x <= 0) flagOv(c);
                         r = if (x != x) x else if (x <= 0) nn else @floatCast(libm.f_log(x));
                     } else if (comptime std.mem.eql(u8, bname, "EXP")) {
-                        if (x > 709.782712893384 and !std.math.isInf(x)) return error.Abort; // dest untouched, block aborted
+                        if (x > 709.782712893384 and !std.math.isInf(x)) {
+                            flagOv(c);
+                            return error.Abort;
+                        } // dest untouched, block aborted
                         r = @floatCast(libm.f_exp(x));
                     } else if (comptime std.mem.eql(u8, bname, "SIN")) {
                         r = if (std.math.isInf(x)) x else @floatCast(libm.f_sin(x));
@@ -904,8 +944,10 @@ fn Gen(comptime op: Op, comptime tc: u8, comptime cls: u8, comptime vr: Var, com
                     } else if (comptime std.mem.eql(u8, bname, "TAN")) {
                         r = if (std.math.isInf(x)) x else @floatCast(libm.f_tan(x));
                     } else if (comptime std.mem.eql(u8, bname, "ASIN")) {
+                        if (x == x and !std.math.isInf(x) and @abs(x) > 1.0) flagOv(c);
                         if (std.math.isInf(x)) r = x else if (T == f32 and x > 1.0 and x <= 1.703125) return error.Abort else r = @floatCast(libm.f_asin(x));
                     } else if (comptime std.mem.eql(u8, bname, "ACOS")) {
+                        if (x == x and !std.math.isInf(x) and @abs(x) > 1.0) flagOv(c);
                         if (std.math.isInf(x)) r = x else if (T == f32 and x > 1.0 and x <= 1.703125) return error.Abort else r = @floatCast(libm.f_acos(x));
                     } else if (comptime std.mem.eql(u8, bname, "ATAN")) {
                         r = @floatCast(libm.f_atan(x));

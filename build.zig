@@ -22,6 +22,19 @@ pub fn build(b: *std.Build) void {
     const run_cmd = b.addRunArtifact(exe);
     b.step("run", "Run the mc7run CLI").dependOn(&run_cmd.step);
 
+    // standalone cyclic PLC runtime
+    const plc = b.addExecutable(.{
+        .name = "mc7plc",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/plc_main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{.{ .name = "mc7vm", .module = mod }},
+        }),
+    });
+    b.installArtifact(plc);
+
     // C ABI library (libmc7vm.so / .a) for hosts written in C/C++/Python (ctypes) -- z7-style proxy surface
     const lib = b.addLibrary(.{
         .name = "mc7vm",

@@ -131,6 +131,8 @@ fn areaWire(area: u16) ?u8 {
         dec.Area.Input => 0x81,
         dec.Area.Output => 0x82,
         dec.Area.Memory => 0x83,
+        dec.Area.Data => 0x84, // DB register
+        dec.Area.XData, dec.Area.Father => 0x85, // DI register (instance data)
         dec.Area.Local, dec.Area.TsLocal => 0x86,
         else => null,
     };
@@ -184,6 +186,14 @@ fn encodeOperand(o: dec.Operand, t: ?u8, raw: bool, iec_size: u8) Unsupported!En
             const byte: u32 = @intCast(o.off / 8);
             if (aw == 0x86) return Enc1{ .desc = 0x40 | sz, .n = 1, .pay = .{ byte, 0 } };
             return Enc1{ .desc = 0x20 | sz, .n = 1, .pay = .{ (@as(u32, aw) << 24) | byte, 0 } };
+        },
+        .db => {
+            // absolute DB access: DB number rides in a second payload word (descriptor 0x6x)
+            if (o.range != dec.Area.Data) return error.UnsupportedForm;
+            if (o.dt == dec.OT.Bool) return Enc1{ .desc = 0x60, .n = 2, .pay = .{ @intCast(o.off), o.num } };
+            if (o.off % 8 != 0) return error.UnsupportedForm;
+            const sz = sizeCode(t orelse o.dt) orelse return error.UnsupportedType;
+            return Enc1{ .desc = 0x60 | sz, .n = 2, .pay = .{ @intCast(o.off / 8), o.num } };
         },
         else => return error.UnsupportedForm,
     }

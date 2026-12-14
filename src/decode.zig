@@ -44,6 +44,8 @@ pub const Area = struct {
     pub const Output: u16 = 3;
     pub const Memory: u16 = 4;
     pub const Data: u16 = 5;
+    pub const XData: u16 = 6;
+    pub const Father: u16 = 12; // V: the caller-provided instance (father) frame -> DI register
     pub const Local: u16 = 7;
     pub const TsLocal: u16 = 77;
 };
