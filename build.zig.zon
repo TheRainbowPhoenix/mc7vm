@@ -1,0 +1,8 @@
+.{
+    .name = .mc7vm,
+    .version = "0.1.0",
+    .fingerprint = 0xe5512c8cf7492961,
+    // The code base is written for and tested with exactly this compiler (std.Io / unmanaged containers era API).
+    .minimum_zig_version = "0.17.1",
+    .paths = .{ "build.zig", "build.zig.zon", "src", "tests", "tools", "README.md", "docs" },
+}
