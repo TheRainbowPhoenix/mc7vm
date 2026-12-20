@@ -139,3 +139,69 @@ export fn mc7vm_prog_scan(p: *prog.Program, flat: [*]u8, flat_len: usize, out: *
     out.* = .{ .steps = st.steps, .nodes = st.nodes, .calls = st.calls };
     return 0;
 }
+
+// ---- vPLC CPU (cpu.zig + store.zig): the surface a zOMSp / z7 host drives ----------------------------------------------------------
+//   mc7cpu_open      boot from a flash directory (PLCSIM store layout) over the z7 flat image: install, activate, warm/cold startup
+//   mc7cpu_install   one download transaction (concatenated OMS objects, as zOMSp receives them): commit to flash + install (passive)
+//   mc7cpu_activate  compile what is not compiled yet (FC, FB, OB), lay out new DBs           -> zomsp_activation callback
+//   mc7cpu_scan      one program cycle                                                       -> the host's cycle thread
+//   mc7cpu_save_retain / mc7cpu_close (close = power-off: retain.o written)
+//   mc7cpu_diag      diagnostic entries as u32 (code << 16 | kind << 14 | number)
+const cpu_mod = @import("cpu.zig");
+const store = @import("store.zig");
+pub const CpuHandle = struct {
+    threaded: std.Io.Threaded,
+    cpu: cpu_mod.Cpu,
+    flash: store.Flash,
+    root: []u8,
+    flat: []u8,
+};
+export fn mc7cpu_open(root: [*:0]const u8, flat: [*]u8, flat_len: usize, kind: u32, cold: u32) ?*CpuHandle {
+    const h = a.create(CpuHandle) catch return null;
+    h.threaded = std.Io.Threaded.init_single_threaded;
+    h.root = a.dupe(u8, std.mem.span(root)) catch return null;
+    h.flat = flat[0..flat_len];
+    h.cpu = cpu_mod.Cpu.init(a, switch (kind) {
+        0 => .threaded,
+        1 => .predecoded,
+        else => .x64,
+    });
+    h.flash = .{ .a = a, .io = h.threaded.io(), .root = h.root };
+    h.flash.format() catch return null;
+    _ = h.flash.load(&h.cpu) catch return null;
+    _ = h.cpu.activate() catch return null;
+    const retain = if (cold != 0) a.alloc(u8, 0) catch return null else h.flash.readRetain() catch return null;
+    defer a.free(retain);
+    h.cpu.startup(h.flat, retain, true) catch return null;
+    return h;
+}
+export fn mc7cpu_install(h: *CpuHandle, bytes: [*]const u8, len: usize) i32 {
+    const n = h.flash.commit(bytes[0..len]) catch return -1;
+    h.cpu.install(bytes[0..len]) catch return -2;
+    return @intCast(n);
+}
+/// returns the number of blocks the compiler rejected (they report diag 8206 when started), < 0 on error
+export fn mc7cpu_activate(h: *CpuHandle) i32 {
+    const r = h.cpu.activate() catch return -1;
+    h.cpu.startup(h.flat, &.{}, false) catch return -2;
+    return @intCast(r);
+}
+export fn mc7cpu_scan(h: *CpuHandle) i32 {
+    const s = h.cpu.scan(h.flat) catch return -1;
+    return @intCast(s.faults);
+}
+export fn mc7cpu_save_retain(h: *CpuHandle) i32 {
+    h.flash.writeRetain(&h.cpu) catch return -1;
+    return 0;
+}
+export fn mc7cpu_diag(h: *CpuHandle, out: [*]u32, cap: usize) usize {
+    const n = @min(cap, h.cpu.diag.items.len);
+    for (h.cpu.diag.items[0..n], 0..) |d, i| out[i] = @as(u32, d.code) << 16 | @as(u32, @intFromEnum(d.kind)) << 14 | d.number;
+    return n;
+}
+export fn mc7cpu_close(h: *CpuHandle) void {
+    h.flash.writeRetain(&h.cpu) catch {};
+    h.cpu.deinit();
+    a.free(h.root);
+    a.destroy(h);
+}

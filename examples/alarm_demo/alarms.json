@@ -1,0 +1,4 @@
+[
+ {"id": 1, "name": "Alarm1", "bit": "M10.0", "domain": 1, "text": "Alarm 1: raised and cleared by the LAD block AlarmLad (network 1)"},
+ {"id": 2, "name": "Alarm2", "program_alarm": "Main.fb.alarm2", "domain": 1, "text": "Alarm 2: Program_Alarm (SFB 108) in the ST function block AlarmFB"}
+]

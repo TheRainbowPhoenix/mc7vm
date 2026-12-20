@@ -14,6 +14,8 @@ const vm = @import("vm.zig");
 
 pub const Kind = enum { threaded, predecoded, x64 };
 
+/// status of the last rejected `Module.load` (code 0xff = the decoder failed), for hosts that report compile errors (cpu.zig)
+pub threadlocal var last_reject: compile.Status = .{};
 pub const LoadError = error{ OutOfMemory, DecodeFailed, CompileRejected };
 
 pub const Instr = struct {
@@ -54,10 +56,15 @@ pub const Module = struct {
     /// Compile MC7+ code (`code`, `consts` = constant pool) to a module.  Mirrors `mc7p_compile_block`:
     /// on rejection `status` carries the DLL-style compile status and `error.CompileRejected` is returned.
     pub fn load(a: std.mem.Allocator, kind: Kind, code: []const u8, consts: []const u8) LoadError!Module {
-        var prog = dec.decodeAll(a, code, consts) catch return error.DecodeFailed;
+        last_reject = .{};
+        var prog = dec.decodeAll(a, code, consts) catch {
+            last_reject.code = 0xff;
+            return error.DecodeFailed;
+        };
         defer prog.deinit(a);
         var c = compile.compile(a, &prog, code.len) catch return error.OutOfMemory;
         if (c.status.code != 0) {
+            last_reject = c.status;
             c.deinit(a);
             return error.CompileRejected;
         }
@@ -223,7 +230,10 @@ pub const Module = struct {
     pub fn run(self: *const Module, c: *vm.Ctx, max_steps: u64) vm.Result {
         var r = self.runInner(c, max_steps);
         // a handler that aborts the block (EXP overflow, ...) is an orderly return, not a fault
-        if (r.fault != null and r.fault.? == error.Abort) r.fault = null;
+        if (r.fault != null and r.fault.? == error.Abort) {
+            r.fault = null;
+            r.aborted = true;
+        }
         return r;
     }
 

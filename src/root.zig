@@ -10,3 +10,7 @@ pub const x64 = @import("x64.zig");
 pub const xmath = @import("xmath.zig");
 pub const prog = @import("prog.zig");
 pub const calls = @import("calls.zig");
+pub const oms = @import("oms.zig");
+pub const cpu = @import("cpu.zig");
+pub const store = @import("store.zig");
+pub const ctl = @import("ctl.zig");

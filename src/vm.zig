@@ -17,6 +17,9 @@ pub const Result = struct {
     fault: ?Fault = null,
     /// true when a template handler is missing (execution stopped there)
     steps: u64 = 0,
+    /// the block was ended by a reported program error (pointer window overrun, unbound slot, ...: DLL err 9516 class); an orderly
+    /// return for the caller, but the CPU logs it (cpu.zig)
+    aborted: bool = false,
 };
 
 /// Operand reference decoded from an operand blob.
@@ -1053,6 +1056,119 @@ fn strCopy(c: *Ctx, o: []const Ref) Fault!void {
     d.at[1] = n;
 }
 
+/// integer operand of a string function (L / P): its width follows the statement's integer type (type_ parameter)
+fn strInt(c: *Ctx, r: Ref) Fault!i64 {
+    if (r.kind == .imm) return @as(i64, @as(i16, @bitCast(@as(u16, @truncate(r.imm)))));
+    return switch (r.size) {
+        1 => try getInt(u8, c, r),
+        4 => try getInt(i32, c, r),
+        8 => try getInt(i64, c, r),
+        else => try getInt(i16, c, r),
+    };
+}
+const StrFn = enum { len, left, right, mid, concat, insert, delete, replace, find };
+/// STR_LEN / LEFT / RIGHT / MID / CONCAT / INSERT / DELETE / REPLACE / FIND (templates 996..1012, String).  Operands in row order: dest,
+/// then the inputs.  Semantics checked against the DLL under unicorn (tools/x86_oracle/diff_str_fn.py): results are cut to the
+/// destination's max length; inputs are read before the destination is written (aliasing safe).
+fn strFn(comptime f: StrFn) Handler {
+    return &struct {
+        fn run(c: *Ctx, o: []const Ref) Fault!void {
+            if (f == .len or f == .find) {
+                const a = (try strView(c, o[1])) orelse return;
+                var r: i64 = a.len;
+                if (f == .find) {
+                    const b = (try strView(c, o[2])) orelse return;
+                    const x = a.at[2..][0..a.len];
+                    const y = b.at[2..][0..b.len];
+                    r = if (y.len == 0) 0 else if (std.mem.indexOf(u8, x, y)) |i| @intCast(i + 1) else 0;
+                }
+                return switch (o[0].size) {
+                    1 => setInt(u8, c, o[0], @intCast(r)),
+                    4 => setInt(i32, c, o[0], @intCast(r)),
+                    8 => setInt(i64, c, o[0], r),
+                    else => setInt(i16, c, o[0], @intCast(r)),
+                };
+            }
+            const d = (try strView(c, o[0])) orelse return;
+            if (c.mem.isRo(o[0].area)) return error.BadOperand;
+            const a = (try strView(c, o[1])) orelse return;
+            var buf: [512]u8 = undefined;
+            var n: usize = 0;
+            const x = a.at[2..][0..a.len];
+            switch (f) {
+                .concat => {
+                    const b = (try strView(c, o[2])) orelse return;
+                    @memcpy(buf[0..x.len], x);
+                    @memcpy(buf[x.len..][0..b.len], b.at[2..][0..b.len]);
+                    n = x.len + b.len;
+                },
+                .left, .right => {
+                    const l = try strInt(c, o[2]);
+                    var k: usize = if (l <= 0) 0 else @min(@as(usize, @intCast(l)), x.len);
+                    if (f == .right) k = @min(k, d.mx); // RIGHT keeps the rightmost chars that fit
+                    @memcpy(buf[0..k], if (f == .left) x[0..k] else x[x.len - k ..]);
+                    n = k;
+                },
+                // MID / DELETE: dest, IN, P, L; REPLACE: dest, IN1, IN2, P, L [D: V16 Mid.cs / Delete.cs / Replace.cs AddReference order]
+                .mid => {
+                    const p = try strInt(c, o[2]);
+                    const l = try strInt(c, o[3]);
+                    if (l > 0 and p > 0 and p <= x.len) {
+                        const st: usize = @intCast(p - 1);
+                        const k = @min(@as(usize, @intCast(l)), x.len - st);
+                        @memcpy(buf[0..k], x[st..][0..k]);
+                        n = k;
+                    }
+                },
+                .insert => {
+                    const b = (try strView(c, o[2])) orelse return;
+                    const p = try strInt(c, o[3]);
+                    if (p >= 0) {
+                        const at: usize = @min(@as(usize, @intCast(p)), x.len);
+                        const y = b.at[2..][0..b.len];
+                        @memcpy(buf[0..at], x[0..at]);
+                        @memcpy(buf[at..][0..y.len], y);
+                        @memcpy(buf[at + y.len ..][0 .. x.len - at], x[at..]);
+                        n = x.len + y.len;
+                    }
+                },
+                .delete => {
+                    const p = try strInt(c, o[2]);
+                    const l = try strInt(c, o[3]);
+                    if (l >= 0 and p > 0) {
+                        @memcpy(buf[0..x.len], x);
+                        n = x.len;
+                        if (p <= x.len) {
+                            const st: usize = @intCast(p - 1);
+                            const k = @min(@as(usize, @intCast(l)), x.len - st);
+                            @memcpy(buf[st .. x.len - k], x[st + k ..]);
+                            n = x.len - k;
+                        }
+                    }
+                },
+                .replace => {
+                    const b = (try strView(c, o[2])) orelse return;
+                    const p = try strInt(c, o[3]);
+                    const l = try strInt(c, o[4]);
+                    const y = b.at[2..][0..b.len];
+                    if (l >= 0 and p > 0) {
+                        const st: usize = @min(@as(usize, @intCast(p - 1)), x.len);
+                        const k: usize = @min(@as(usize, @intCast(l)), x.len - st);
+                        @memcpy(buf[0..st], x[0..st]);
+                        @memcpy(buf[st..][0..y.len], y);
+                        @memcpy(buf[st + y.len ..][0 .. x.len - st - k], x[st + k ..]);
+                        n = x.len - k + y.len;
+                    }
+                },
+                else => unreachable,
+            }
+            const m = @min(n, d.mx);
+            @memcpy(d.at[2..][0..m], buf[0..m]);
+            d.at[1] = @intCast(m);
+        }
+    }.run;
+}
+
 /// {LD,A,O,X}_CMP_STR: bytewise unsigned lexicographic compare (shorter prefix is smaller); an invalid string makes the result FALSE
 /// (the condition class travels in blob header bits 24+, handed over in Ref.imm of the string operands).
 fn strCmp(c: *Ctx, o: []const Ref, comptime kind: u8) Fault!void {
@@ -1688,7 +1804,11 @@ fn naddrIndex(c: *Ctx, o: []const Ref) Fault!void {
     const idx: usize = slotIdxCtx(o[3].off);
     const off: usize = @intCast(o[5].imm);
     if (idx >= c.mem.pslots.len) return error.BadOperand;
-    const d = c.mem.dbSlice(db) orelse {
+    const hash: u32 = @truncate(o[2].imm);
+    const cpu_grant = if (c.mem.call_host) |h| h.grant != null else false;
+    // with a CPU attached its block table is the only source (unresolvable -> unbound, the CPU logs it); else the z7-DB-index extension
+    const via_cpu: ?[]u8 = if (cpu_grant) c.mem.call_host.?.grant.?(c.mem.call_host.?.ctx, db, hash) else null;
+    const d = via_cpu orelse (if (cpu_grant) null else c.mem.dbSlice(db)) orelse {
         c.mem.pslots[idx] = .{};
         return;
     };
@@ -1699,7 +1819,422 @@ fn naddrIndex(c: *Ctx, o: []const Ref) Fault!void {
     c.mem.pslots[idx] = .{ .data = d[off..][0..size], .bound = true, .ro = false };
 }
 
+/// CALL of a system function (templates 102..105, the DLL's CALL row): o[0] = block number, o[1] = result destination.
+/// SFC 64 TIME_TCK: a millisecond counter, wraps at 2^31 like the CPU's (Time = DInt ms, 0 .. 2^31-1).
+/// TIA-style system block call `CALL :Block_SFC|Block_SFB <UDInt callee idx> <UInt block number>` (templates 104 SFC / 105 SFB) [D: PlusExpand.cs
+/// ExpandCallBegin; DLL handler 102/104 looks the block up by its Word number and calls the C++ system-block object, else diag 0x253f].
+/// Parameters travel in the caller's call frame exactly like an FC call (calls.py build_callee_abi slot allocation: Ret_Val first, then
+/// Input/Output in declaration order; InOut / struct outputs as @PC pointers from 2; SFB instance at @PC.4).  Built-ins below; every other
+/// number goes to the host (mem.CallHost.sys) so the vPLC can implement Program_Alarm / RDREC / TSEND on its side.
+fn sysCall(comptime sfb: bool) Handler {
+    return &struct {
+        fn run(c: *Ctx, o: []const Ref) Fault!void {
+            if (o.len < 2) return error.BadOperand;
+            const n: u16 = @truncate(try getInt(u32, c, o[1]) & 0xffff);
+            const m = c.mem;
+            if (!sfb) switch (n) {
+                64 => { // TIME_TCK: RET_VAL Time (Slot32.0) = ms tick
+                    m.scSet(i32, 0, @intCast(nowMs() & 0x7fffffff));
+                    return;
+                },
+                1 => { // RD_SYS_T: RET_VAL Int (Slot16.0), OUT DTL via @PC.2 (system time = UTC)
+                    m.scSet(i16, 0, 0);
+                    if (m.pc(2)) |d| writeDtl(d, realNs());
+                    return;
+                },
+                else => {},
+            };
+            const h = m.call_host orelse return error.Unimplemented;
+            const f = h.sys orelse return error.Unimplemented;
+            if (!try f(h.ctx, m, sfb, n)) return error.Unimplemented;
+        }
+    }.run;
+}
+/// DTL (12 B): YEAR UInt, MONTH, DAY, WEEKDAY (1 = Sunday), HOUR, MINUTE, SECOND USInt, NANOSECOND UDInt
+pub fn writeDtl(d: []u8, ns: i128) void {
+    if (d.len < 12) return;
+    const secs: u64 = @intCast(@divFloor(ns, 1_000_000_000));
+    const es = std.time.epoch.EpochSeconds{ .secs = secs };
+    const yd = es.getEpochDay().calculateYearDay();
+    const md = yd.calculateMonthDay();
+    const ds = es.getDaySeconds();
+    std.mem.writeInt(u16, d[0..2], yd.year, .big);
+    d[2] = md.month.numeric();
+    d[3] = md.day_index + 1;
+    d[4] = @intCast((es.getEpochDay().day + 4) % 7 + 1); // 1970-01-01 was a Thursday (5)
+    d[5] = ds.getHoursIntoDay();
+    d[6] = ds.getMinutesIntoHour();
+    d[7] = ds.getSecondsIntoMinute();
+    std.mem.writeInt(u32, d[8..12], @intCast(@mod(ns, 1_000_000_000)), .big);
+}
+
+fn realNs() i128 {
+    var ts: std.os.linux.timespec = undefined;
+    _ = std.os.linux.clock_gettime(.REALTIME, &ts);
+    return @as(i128, ts.sec) * 1_000_000_000 + ts.nsec;
+}
+pub fn nowMsPub() u32 {
+    return nowMs();
+}
+fn nowMs() u32 {
+    var ts: std.os.linux.timespec = undefined;
+    _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
+    return @truncate(@as(u64, @intCast(ts.sec)) * 1000 + @as(u64, @intCast(ts.nsec)) / 1_000_000);
+}
+fn field(r: Ref, off: u32, size: u8) Ref {
+    var f = r;
+    f.off += off;
+    f.size = size;
+    f.kind = .mem;
+    return f;
+}
+/// IEC timers (TON / TOF / TP / TA = TONR, R_TA, LD_Q, ET): the DLL compiles them to fixed templates 679..686 (class 26/27, no type
+/// selection). Instance layout used here [I: the IEC_TIMER member offsets of the firmware are not decoded]: +0 start time (ms),
+/// +4 PT, +8 ET, +12 IN of the last call, +13 Q, +14 running. Time base: the CPU's monotonic millisecond clock (TIME_TCK).
+fn iecTimer(comptime kind: enum { ton, tof, tp, ta }) Handler {
+    return &struct {
+        fn run(c: *Ctx, o: []const Ref) Fault!void {
+            if (o.len < 1) return error.BadOperand;
+            const inst = o[0];
+            const in = c.rlo;
+            const now = nowMs();
+            const pt: u32 = if (o.len > 1) @bitCast(try getInt(i32, c, o[1])) else @bitCast(try getInt(i32, c, field(inst, 4, 4)));
+            try setInt(i32, c, field(inst, 4, 4), @bitCast(pt));
+            var start: u32 = @bitCast(try getInt(i32, c, field(inst, 0, 4)));
+            const prev = (try getInt(u8, c, field(inst, 12, 1))) != 0;
+            var running = (try getInt(u8, c, field(inst, 14, 1))) != 0;
+            var et: u32 = @bitCast(try getInt(i32, c, field(inst, 8, 4)));
+            var q = false;
+            switch (kind) {
+                .ton => {
+                    if (in and !prev) start = now;
+                    et = if (in) @min(now -% start, pt) else 0;
+                    q = in and et >= pt;
+                },
+                .tof => {
+                    if (!in and prev) start = now;
+                    et = if (in) 0 else @min(now -% start, pt);
+                    q = in or (prev or running) and et < pt;
+                    running = !in and et < pt;
+                },
+                .tp => {
+                    if (in and !prev and !running) {
+                        start = now;
+                        running = true;
+                    }
+                    if (running) {
+                        et = @min(now -% start, pt);
+                        if (et >= pt) running = false;
+                    } else if (!in) et = 0;
+                    q = running;
+                },
+                .ta => { // TONR: accumulates while IN, holds when IN drops, R_TA resets
+                    if (in and !prev) start = now -% et;
+                    if (in) et = @min(now -% start, pt);
+                    q = et >= pt;
+                },
+            }
+            try setInt(i32, c, field(inst, 0, 4), @bitCast(start));
+            try setInt(i32, c, field(inst, 8, 4), @bitCast(et));
+            try setInt(u8, c, field(inst, 12, 1), @intFromBool(in));
+            try setInt(u8, c, field(inst, 13, 1), @intFromBool(q));
+            try setInt(u8, c, field(inst, 14, 1), @intFromBool(running));
+            c.rlo = q;
+        }
+    }.run;
+}
+fn timerReset(c: *Ctx, o: []const Ref) Fault!void { // R_TA [inst]: reset when RLO
+    if (o.len < 1) return error.BadOperand;
+    if (!c.rlo) return;
+    try setInt(i32, c, field(o[0], 8, 4), 0);
+    try setInt(u8, c, field(o[0], 13, 1), 0);
+    try setInt(u8, c, field(o[0], 14, 1), 0);
+}
+fn timerQ(c: *Ctx, o: []const Ref) Fault!void { // LD_Q [inst]
+    if (o.len < 1) return error.BadOperand;
+    c.rlo = (try getInt(u8, c, field(o[0], 13, 1))) != 0;
+}
+fn timerEt(c: *Ctx, o: []const Ref) Fault!void { // ET [dst, inst]
+    if (o.len < 2) return error.BadOperand;
+    try setInt(i32, c, o[0], try getInt(i32, c, field(o[1], 8, 4)));
+}
+
+fn boolCombine(c: *Ctx, comptime k: u8, comptime neg: bool, v: bool) void {
+    const h = if (neg) !v else v;
+    switch (k) {
+        'L' => c.rlo = h,
+        'A' => c.rlo = c.rlo and h,
+        'O' => c.rlo = c.rlo or h,
+        else => c.rlo = c.rlo != h,
+    }
+}
+/// {LD,A,O,X}{N}_Q [instance]: IEC timer Q combined into the RLO (templates 686..693; LD_Q = timerQ)
+fn timerQOp(comptime k: u8, comptime neg: bool) Handler {
+    return &struct {
+        fn run(c: *Ctx, o: []const Ref) Fault!void {
+            if (o.len < 1) return error.BadOperand;
+            boolCombine(c, k, neg, (try getInt(u8, c, field(o[0], 13, 1))) != 0);
+        }
+    }.run;
+}
+/// {LD,A,O,X}{N}_OK [Real|LReal]: the value is a valid floating-point number (zero or normal: NaN, +-Inf and denormals fail, checked against the DLL), combined into the RLO
+/// (templates 578..585 Real, 586..593 LReal)
+fn okOp(comptime T: type, comptime k: u8, comptime neg: bool) Handler {
+    return &struct {
+        fn run(c: *Ctx, o: []const Ref) Fault!void {
+            if (o.len < 1) return error.BadOperand;
+            const x = try getFraw(T, c, o[0]);
+            boolCombine(c, k, neg, x == 0 or std.math.isNormal(x)); // DLL: NaN, +-Inf and denormals are not OK
+        }
+    }.run;
+}
+
+/// MOVE_STRUCT / *_CMP_STRUCT map id: the DLL normalises it first (sub_10274000): 0x0201xxxx -> 0x0200xxxx, 0x0218xxxx -> 0x0208xxxx,
+/// 0x021Axx / 0x021Bxxxx clear bit 20, 0x99..0x9F xxxxxx clear bit 27 [D].  A changed id takes the type-mapped copy (layout
+/// conversion through the CPU's type objects); an unchanged one the direct path.
+fn structMapNorm(id: u32) u32 {
+    if (id -% 0x2010000 <= 0xffff) return id & 0x200ffff;
+    if (id -% 0x2180000 <= 0xffff) return id & 0x208ffff;
+    if (id -% 0x21a0000 <= 0xff or id -% 0x21b0000 <= 0xffff) return id & 0xffefffff;
+    if (id +% 0x67000000 <= 0x6ffffff) return id & 0x97ffffff;
+    return id;
+}
+/// bytes moved / compared for an elementary map id 0x0200_00tt, measured on the DLL (tools/diff_struct.py: MOVE_STRUCT of a 64-byte
+/// pattern, count of bytes written) [T].  0 = the DLL moves nothing.
+const struct_elem_size = [_]u8{ 0, 1, 1, 1, 2, 2, 4, 4, 4, 2, 4, 4, 0, 0, 0, 0, 0, 0, 0, 1, 6, 0, 10, 2, 2, 2, 0, 0, 2, 2, 6, 16, 2, 2, 2, 2, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 8, 8, 8, 1, 2, 4, 1, 1, 2, 4, 8, 4, 2, 2, 0, 8, 8, 8, 12, 28, 3, 12, 24 };
+/// size of the data a struct map id stands for: elementary ids from the measured table, everything else (UDT / system types) from the
+/// host's type registry (mem.CallHost.type_size; the CPU's type objects).  null = unknown: the DLL then moves / compares nothing.
+fn structSize(c: *Ctx, id: u32) ?usize {
+    const n = structMapNorm(id);
+    if (n >> 16 == 0x0200 and n & 0xffff < struct_elem_size.len and n == id) {
+        const z = struct_elem_size[n & 0xffff];
+        return if (z == 0) null else z;
+    }
+    const h = c.mem.call_host orelse return null;
+    const f = h.type_size orelse return null;
+    return f(h.ctx, id);
+}
+fn structBytes(c: *Ctx, r: Ref, n: usize) Fault![]u8 {
+    if (r.kind == .imm) return error.BadOperand;
+    const a = try areaSlice(c, r.area);
+    const off: usize = if (r.kind == .bit) r.off >> 3 else r.off; // struct operands come as bit addresses (descriptor 0)
+    if (off + n > a.len) return error.OutOfRange;
+    return a[off..][0..n];
+}
+/// MOVE_STRUCT [map id] dest src (template 740).  [T] elementary ids: bytes and count match the DLL; [I] UDT ids are copied byte for
+/// byte, i.e. as if source and destination had the same layout (the DLL's mapped copy between optimized and standard layouts is
+/// not implemented).
+fn moveStruct(c: *Ctx, o: []const Ref) Fault!void {
+    if (o.len < 3) return error.BadOperand;
+    const id = try getInt(u32, c, o[0]);
+    if (c.mem.isRo(o[1].area)) return error.BadOperand;
+    if (id == 0x02000013 or id == 0x0200003e) {
+        // String / WString ids: the DLL only zeroes the destination's current length (measured with valid and invalid sources;
+        // a real string assignment is STR_COPY, which TIA uses instead) [T: observed, meaning not decoded]
+        const w: usize = if (id == 0x0200003e) 2 else 1;
+        const d = try structBytes(c, o[1], 2 * w);
+        @memset(d[w..], 0);
+        return;
+    }
+    const n = structSize(c, id) orelse return;
+    const d = try structBytes(c, o[1], n);
+    const s = try structBytes(c, o[2], n);
+    std.mem.copyForwards(u8, d, s);
+}
+
+/// RESET_STRUCT [map id] dest (template 744): the DLL resets to the type's start values from its type object; with an elementary id
+/// (no type object) it changes nothing [T].  UDT ids with a host-known size are zero-filled here [I: start values not modelled].
+fn resetStruct(c: *Ctx, o: []const Ref) Fault!void {
+    if (o.len < 2) return error.BadOperand;
+    const id = try getInt(u32, c, o[0]);
+    if (id >> 16 == 0x0200) return;
+    const n = structSize(c, id) orelse return;
+    if (c.mem.isRo(o[1].area)) return error.BadOperand;
+    @memset(try structBytes(c, o[1], n), 0);
+}
+/// {LD,A,O,X}_CMP_STRUCT [map id] a b [logic * 2 + NE] (template 741, shared by the four ops: the 4th blob operand selects the logic
+/// op and EQ / NE).  Bytewise equality over the type's size.  [T] for the elementary ids except 0x0a, 0x13, 0x3e, 0x41, 0x43, where
+/// the DLL compares by value (EQ is FALSE even for equal bytes): those give "not equal" here.
+fn cmpStruct(c: *Ctx, o: []const Ref) Fault!void {
+    if (o.len < 4) return error.BadOperand;
+    const id = try getInt(u32, c, o[0]);
+    const t = id & 0xffff;
+    const elem = id >> 16 == 0x0200;
+    const host_n: ?usize = if (elem) null else structSize(c, id);
+    // not compared: String / WString / 0x43 ids, and type ids the CPU does not know that do not normalise to an elementary id:
+    // RLO := FALSE whatever the logic op [T, standalone DLL without type objects]
+    if ((elem and (t == 0x13 or t == 0x3e or t == 0x43)) or (!elem and host_n == null and structMapNorm(id) >> 16 != 0x0200)) {
+        c.rlo = false;
+        return;
+    }
+    var eq = elem; // elementary id the DLL moves nothing for: equal; id normalising to an elementary one (mapped path): not equal [T]
+    if (if (elem) structSize(c, id) else host_n) |n| eq = std.mem.eql(u8, try structBytes(c, o[1], n), try structBytes(c, o[2], n)); // [I] for host-sized UDT ids
+    if (elem and (t == 0x0a or t == 0x41)) eq = false;
+    const sel: u32 = @truncate(o[3].imm);
+    const h = if (sel & 1 != 0) !eq else eq;
+    switch (sel >> 1) {
+        0 => boolCombine(c, 'L', false, h),
+        1 => boolCombine(c, 'A', false, h),
+        2 => boolCombine(c, 'O', false, h),
+        else => boolCombine(c, 'X', false, h),
+    }
+}
+
+// ---- native addresses (NADDR family), base set.  Semantics from the DLL under unicorn (tools/diff_naddr.py) [T]:
+//   NADDR ptr db area off           ptr := ungranted address {area, db, bit offset}
+//   NADDR_GRANT len ptr db area off same, then granted for `len` bytes when [off/8, off/8+len) lies inside the area; else ungranted
+//   NADDR_GRANT_LEN len ptr         grant the address already in ptr
+//   MOVE_NADDR dst src / MOVE_NADDR_GRANT len dst src   copy (and re-grant with `len`)
+//   NADDR_NIL ptr; IS_NIL ptr / IS_GRANTED ptr -> RLO; NADDR_OFFSET / NADDR_DB ptr v; MOVE_NADDR_3 db area off <- ptr
+// Areas: 0x81 I, 0x82 Q, 0x83 M, 0x86 L (frame), 0x84 DB n (the CPU's / z7's DB n).
+fn naddrArea(c: *Ctx, area: u16, db: u16) ?[]u8 {
+    return switch (area) {
+        0x84 => c.mem.dbSlice(db),
+        0x81, 0x82, 0x83, 0x86 => c.mem.area(area),
+        else => null,
+    };
+}
+fn naddrGrantSlot(c: *Ctx, idx: usize, len: usize) void {
+    const s = &c.mem.pslots[idx];
+    const d = naddrArea(c, s.area, s.db) orelse {
+        s.bound = false;
+        return;
+    };
+    const first: usize = s.boff / 8;
+    if (s.boff % 8 != 0 or first + len > d.len) {
+        s.bound = false;
+        return;
+    }
+    s.data = d[first..][0..len];
+    s.bound = true;
+    s.ro = false;
+    s.ungranted = false;
+}
+fn ptrIdx(r: Ref) Fault!usize {
+    const i: usize = slotIdxCtx(r.off);
+    return i;
+}
+fn immU(c: *Ctx, r: Ref) Fault!u32 {
+    return getInt(u32, c, r) catch @truncate(r.imm);
+}
+fn naddrOp(comptime k: enum { naddr, grant, grant_len, nil, offset, db, move, move_grant, is_nil, is_granted, move3 }) Handler {
+    return &struct {
+        fn run(c: *Ctx, o: []const Ref) Fault!void {
+            switch (k) {
+                .naddr, .grant => {
+                    const b: usize = if (k == .grant) 1 else 0;
+                    if (o.len < 4 + b) return error.BadOperand;
+                    const i = try ptrIdx(o[b]);
+                    c.mem.pslots[i] = .{ .area = @truncate(try immU(c, o[b + 2])), .db = @truncate(try immU(c, o[b + 1])), .boff = try immU(c, o[b + 3]) };
+                    if (k == .grant) naddrGrantSlot(c, i, try immU(c, o[0]));
+                },
+                .grant_len => naddrGrantSlot(c, try ptrIdx(o[1]), try immU(c, o[0])),
+                .nil => c.mem.pslots[try ptrIdx(o[0])] = .{},
+                .offset => {
+                    // the DLL clears the grant flag but keeps base and size: accesses still go through at the new offset [T]
+                    const i = try ptrIdx(o[0]);
+                    const s = &c.mem.pslots[i];
+                    const was = s.bound;
+                    const len = s.data.len;
+                    s.boff = try immU(c, o[1]);
+                    if (was) {
+                        naddrGrantSlot(c, i, len);
+                        s.ungranted = s.bound;
+                    }
+                },
+                .db => {
+                    const s = &c.mem.pslots[try ptrIdx(o[0])];
+                    s.db = @truncate(try immU(c, o[1]));
+                    s.bound = false;
+                },
+                .move => c.mem.pslots[try ptrIdx(o[0])] = c.mem.pslots[try ptrIdx(o[1])],
+                .move_grant => {
+                    const d = try ptrIdx(o[1]);
+                    c.mem.pslots[d] = c.mem.pslots[try ptrIdx(o[2])];
+                    naddrGrantSlot(c, d, try immU(c, o[0]));
+                },
+                .is_nil => {
+                    const s = c.mem.pslots[try ptrIdx(o[0])];
+                    c.rlo = !s.bound and s.area == 0;
+                },
+                .is_granted => c.rlo = c.mem.pslots[try ptrIdx(o[0])].bound and !c.mem.pslots[try ptrIdx(o[0])].ungranted,
+                .move3 => {
+                    if (o.len < 4) return error.BadOperand;
+                    const s = c.mem.pslots[try ptrIdx(o[3])];
+                    try setInt(u16, c, o[0], s.db);
+                    try setInt(u8, c, o[1], @truncate(s.area));
+                    try setInt(u32, c, o[2], s.boff);
+                },
+            }
+        }
+    }.run;
+}
+
 pub fn handlerFor(id: usize) Handler {
+    switch (id) {
+        740 => return &moveStruct,
+        38 => return naddrOp(.naddr),
+        39 => return naddrOp(.grant),
+        44 => return naddrOp(.nil),
+        46 => return naddrOp(.offset),
+        48 => return naddrOp(.db),
+        49 => return naddrOp(.grant_len),
+        53 => return naddrOp(.move),
+        54 => return naddrOp(.move_grant),
+        64 => return naddrOp(.is_nil),
+        65 => return naddrOp(.is_granted),
+        1036 => return naddrOp(.move3),
+        741 => return &cmpStruct,
+        744 => return &resetStruct,
+        687 => return timerQOp('L', true),
+        688 => return timerQOp('A', false),
+        689 => return timerQOp('A', true),
+        690 => return timerQOp('O', false),
+        691 => return timerQOp('O', true),
+        692 => return timerQOp('X', false),
+        693 => return timerQOp('X', true),
+        578 => return okOp(f32, 'L', false),
+        579 => return okOp(f32, 'L', true),
+        580 => return okOp(f32, 'A', false),
+        581 => return okOp(f32, 'A', true),
+        582 => return okOp(f32, 'O', false),
+        583 => return okOp(f32, 'O', true),
+        584 => return okOp(f32, 'X', false),
+        585 => return okOp(f32, 'X', true),
+        586 => return okOp(f64, 'L', false),
+        587 => return okOp(f64, 'L', true),
+        588 => return okOp(f64, 'A', false),
+        589 => return okOp(f64, 'A', true),
+        590 => return okOp(f64, 'O', false),
+        591 => return okOp(f64, 'O', true),
+        592 => return okOp(f64, 'X', false),
+        593 => return okOp(f64, 'X', true),
+        else => {},
+    }
+    switch (id) { // STRING functions (String variants; the WString ids +1 stay unimplemented)
+        996 => return strFn(.len),
+        998 => return strFn(.left),
+        1000 => return strFn(.right),
+        1002 => return strFn(.mid),
+        1004 => return strFn(.concat),
+        1006 => return strFn(.insert),
+        1008 => return strFn(.delete),
+        1010 => return strFn(.replace),
+        1012 => return strFn(.find),
+        else => {},
+    }
+    if (id == 102 or id == 104) return sysCall(false);
+    if (id == 103 or id == 105) return sysCall(true);
+    switch (id) {
+        679 => return iecTimer(.ton),
+        680 => return iecTimer(.tof),
+        681 => return iecTimer(.tp),
+        682 => return iecTimer(.ta),
+        683 => return &timerReset,
+        684 => return &timerEt,
+        686 => return &timerQ,
+        else => {},
+    }
     if (id == 37) return &naddrDirect;
     if (id == 1123) return &naddrIndex;
     if (id >= max_templates) return &unimpl;

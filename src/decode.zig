@@ -470,8 +470,8 @@ fn tryCandidate(a: std.mem.Allocator, c: Cand, code: []const u8, pos: usize, con
                 const mask: u16 = (@as(u16, 1) << width) - 1;
                 const bits: u8 = @intCast((@as(u16, code[pos + p.a]) >> @as(u4, @intCast(p.b))) & mask);
                 var found: ?u8 = null;
-                for (p.coding) |cd| if (cd.enc == bits) {
-                    found = cd.t;
+                for (p.coding) |cd| if (cd.enc == bits and found == null) {
+                    found = cd.t; // first match: several types can share a coding value (STR_LEN: String / 3 / 2 all 0)
                 };
                 if (found == null) return null;
                 try ops.append(a, .{ .kind = .type_, .dt = found.? });

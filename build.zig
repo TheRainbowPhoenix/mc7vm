@@ -35,6 +35,19 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(plc);
 
+    // vPLC CPU: flash (PLCSIM store layout) -> block table -> compile -> cycles on the z7 shm
+    const cpu = b.addExecutable(.{
+        .name = "mc7cpu",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/cpu_main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{.{ .name = "mc7vm", .module = mod }},
+        }),
+    });
+    b.installArtifact(cpu);
+
     // C ABI library (libmc7vm.so / .a) for hosts written in C/C++/Python (ctypes) -- z7-style proxy surface
     const lib = b.addLibrary(.{
         .name = "mc7vm",

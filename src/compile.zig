@@ -24,6 +24,18 @@ const select = @import("select.zig");
 
 pub const chunk_words: usize = 256;
 pub var debug: bool = false;
+/// VM extension switch: IEC timer instructions (see the statement loop)
+pub var ext_timers: bool = true;
+fn isTimerOp(name: []const u8) bool {
+    for ([_][]const u8{ "TON", "TOF", "TP", "TA", "R_TA", "LD_Q", "LDN_Q", "A_Q", "AN_Q", "O_Q", "ON_Q", "X_Q", "XN_Q", "ET" }) |n| if (std.mem.eql(u8, name, n)) return true;
+    return false;
+}
+/// NADDR base set (vm.zig naddrOp): the recorded verdicts (7/1) came from probes whose block header declared no pointer slots; with
+/// the slots declared (tools/dllc.py header) the DLL compiles and runs every shape in tools/diff_naddr.py [T]
+fn isNaddrBase(name: []const u8) bool {
+    for ([_][]const u8{ "NADDR", "NADDR_GRANT", "NADDR_GRANT_LEN", "NADDR_NIL", "NADDR_OFFSET", "NADDR_DB", "MOVE_NADDR", "MOVE_NADDR_GRANT", "IS_NIL", "IS_GRANTED", "MOVE_NADDR_3" }) |n| if (std.mem.eql(u8, name, n)) return true;
+    return false;
+}
 /// true = behave exactly like the DLL's compiler: reject the VM-extension ops (BBOOL family, MOVE_BOOL_18/81, JMP_BBOOL) the DLL has no template for
 pub var strict_dll: bool = false;
 
@@ -124,7 +136,12 @@ fn sizeCode(t: u8) ?u8 {
         dec.OT.Word, dec.OT.Int, dec.OT.UInt => 2,
         dec.OT.DWord, dec.OT.DInt, dec.OT.UDInt, dec.OT.Real => 4,
         dec.OT.LWord, dec.OT.LInt, dec.OT.ULInt, dec.OT.LReal => 8,
-        else => null,
+        11 => 4, // Time: IEC timer type parameter (TON :Time)
+        64 => 8, // LTime (TON :LTime)
+        else => blk: {
+            if (debug) std.debug.print("  no size code for type {d}\n", .{t});
+            break :blk null;
+        },
     };
 }
 
@@ -145,6 +162,9 @@ const naddr_write_flag: u8 = 0x10;
 /// block-call sequence state while compiling (CALL_INDEX .. CALL_EXECUTE .. CALL_FRAME_CLEAR): 0 closed, 1 after CALL_INDEX, 2 after CALL_EXECUTE.
 /// The DLL accepts @SC / @PC operands only inside a sequence (elsewhere it silently stops the stream) and rejects mis-ordered sequences (status 67).
 var call_state: u8 = 0;
+/// the block contains a TIA-style system CALL (`CALL :Block_SFC|SFB idx num`): its parameters travel in the @SC call frame without a
+/// CALL_INDEX bracket (PlusExpand ExpandCallBegin), so @SC / @PC operands are accepted anywhere in it [I: DLL acceptance not verified]
+var sys_frame: bool = false;
 
 /// Callee table the DLL's compile resolves CALL_INDEX against (`mc7_cursor`, see tools/dllc.py link_table): entry position = the CALL_INDEX index operand;
 /// `kind` (2/18 FC-like, 3/19 FB-like, 4, 5) selects the template (1135/1134/1137/1136), `id` goes into the third operand.  null = no table given:
@@ -156,6 +176,12 @@ var pending_ret: ?u32 = null;
 const Enc1 = struct { desc: u8, n: u8, pay: [2]u32 };
 
 fn encodeOperand(o: dec.Operand, t: ?u8, raw: bool, iec_size: u8) Unsupported!Enc1 {
+    if ((t orelse o.dt) == 0 and o.kind == .mem) {
+        // untyped (struct) operand of MOVE_STRUCT / *_CMP_STRUCT: descriptor 0, area byte << 24 | bit address
+        // (DLL compile of LD_CMP_STRUCT %LB10 %LB40: 0x86000050 / 0x86000140)
+        const aw = areaWire(o.area) orelse return error.UnsupportedForm;
+        return Enc1{ .desc = 0, .n = 1, .pay = .{ (@as(u32, aw) << 24) | @as(u32, @intCast(o.off)), 0 } };
+    }
     if ((t orelse o.dt) == dec.OT.String) {
         // STRING operands (descriptor 9): %L strings carry the raw bit address, literals point into the constant pool (area 8, bit offset)
         if (o.kind == .imm and o.cx == .latin1) return Enc1{ .desc = 0x09, .n = 1, .pay = .{ 0x08000000 | @as(u32, @intCast(o.off * 8)), 0 } };
@@ -222,13 +248,24 @@ fn encodeOperand(o: dec.Operand, t: ?u8, raw: bool, iec_size: u8) Unsupported!En
                     dec.Scope.NativeLocal => 0xa0,
                     dec.Scope.NativeBlock => 0xb0,
                     dec.Scope.NativeGlobal => 0x92,
-                    dec.Scope.NativeCall => if (call_state != 0) @as(u32, 0x94) else return error.UnsupportedForm,
+                    dec.Scope.NativeCall => if (call_state != 0 or sys_frame) @as(u32, 0x94) else return error.UnsupportedForm,
                     else => return error.UnsupportedForm,
                 };
                 return Enc1{ .desc = 0, .n = 1, .pay = .{ (ab << 24) | o.num, 0 } };
             }
             const sz = sizeCode(t orelse o.dt) orelse return error.UnsupportedType;
             if (sz == 0) return error.UnsupportedForm;
+            if (o.range == 7 and sz == 4) {
+                // SlotReal is a pool of its own (not an alias of Slot32), 8-byte stride: DLL compile of MOVE :DWord @SL/@SB.SlotReal.n
+                // -> 0x19c / 0xc1a + 8n; the call frame is the block frame + 0x1a20 (as for every pool)
+                const base: u32 = switch (o.scope) {
+                    dec.Scope.NativeLocal => 0x19c,
+                    dec.Scope.NativeBlock => 0xc1a,
+                    dec.Scope.NativeCall => if (call_state != 0 or sys_frame) @as(u32, 0xc1a + 0x1a20) else return error.UnsupportedForm,
+                    else => return error.UnsupportedForm,
+                };
+                return Enc1{ .desc = 0x54, .n = 1, .pay = .{ base + o.num * 8, 0 } };
+            }
             switch (o.scope) {
                 dec.Scope.NativeLocal => {
                     const base: u32 = switch (sz) {
@@ -254,7 +291,7 @@ fn encodeOperand(o: dec.Operand, t: ?u8, raw: bool, iec_size: u8) Unsupported!En
                 },
                 dec.Scope.NativeCall => {
                     // call-frame slots: only inside a CALL_INDEX .. CALL_FRAME_CLEAR sequence (the DLL drops the statement elsewhere)
-                    if (call_state == 0) return error.UnsupportedForm;
+                    if (call_state == 0 and !sys_frame) return error.UnsupportedForm;
                     const base: u32 = switch (sz) {
                         1 => 0x2276,
                         2 => 0x22b6,
@@ -273,7 +310,7 @@ fn encodeOperand(o: dec.Operand, t: ?u8, raw: bool, iec_size: u8) Unsupported!En
                 dec.Scope.NativeLocal => return Enc1{ .desc = 0x51, .n = 1, .pay = .{ 456 + 52 * o.num, 0 } },
                 dec.Scope.NativeBlock => return Enc1{ .desc = 0x51, .n = 1, .pay = .{ 3350 + 52 * o.num, 0 } },
                 dec.Scope.NativeCall => {
-                    if (call_state == 0) return error.UnsupportedForm;
+                    if (call_state == 0 and !sys_frame) return error.UnsupportedForm;
                     return Enc1{ .desc = 0x51, .n = 1, .pay = .{ 10038 + 52 * o.num, 0 } };
                 },
                 else => return error.UnsupportedForm,
@@ -532,7 +569,11 @@ fn buildBlob(em: *Emit, s: dec.Stmt, p: Parts, target: ?u32, skip_last_ident: bo
         const iec: u8 = if (id.mode == 15) 3 * (sizeCode(if (p.ntypes > 0) p.types[0] else 0) orelse return error.UnsupportedType) else 0;
         // F_* (fail-safe) ops: only the mode-16 operand (the signature/state array) uses the raw bit-address form
         const rawf = if (opIs(s.op, "F_MUL")) id.mode == 16 else if (opIs(s.op, "F_SR")) false else (p.has_array or isBlockOp(s.op));
-        encs[i] = encodeOperand(id.o, id.t, rawf, iec) catch |err| {
+        // IEC timer PT ('src' ident with Undef predef): its type is the statement's type parameter (Time / LTime)
+        const t_eff: ?u8 = if ((id.t == null or id.t.? == 255) and id.o.dt == 255 and p.ntypes > 0) p.types[0] else id.t;
+        var o_eff = id.o;
+        if (o_eff.dt == 255 and t_eff != null) o_eff.dt = t_eff.?;
+        encs[i] = encodeOperand(o_eff, t_eff, rawf, iec) catch |err| {
             if (debug) std.debug.print("  operand {d} kind {s} dt {d} t {any}: {s}\n", .{ i, @tagName(id.o.kind), id.o.dt, id.t, @errorName(err) });
             return err;
         };
@@ -587,6 +628,10 @@ pub fn compile(a: std.mem.Allocator, prog: *const dec.Program, code_len: usize) 
     var em = Emit{ .a = a };
     defer em.deinit();
     call_state = 0;
+    sys_frame = false;
+    for (prog.stmts) |s0| {
+        if (opIs(s0.op, "CALL")) sys_frame = true;
+    }
     var ci_word: u32 = 0;
     var ce_word: ?u32 = null;
     try em.newChunk();
@@ -757,10 +802,17 @@ pub fn compile(a: std.mem.Allocator, prog: *const dec.Program, code_len: usize) 
                 if (id.o.kind == .imm) has_imm = true;
             }
             if (if (has_imm) boolImmStatus(e.name, parts) else null) |v| {
+                if (debug) std.debug.print("  boolImm {s} nidents {d} dt0 {d} ntypes {d}\n", .{ e.name, parts.nidents, if (parts.nidents > 0) parts.idents[0].o.dt else 0, parts.ntypes });
                 status = fail(v[0], v[1]);
                 break :stmts;
             }
-            if (neverFor(e.name, has_imm) orelse verdictFor(key)) |v| {
+            // IEC timers: TIA V16 emits TON / TOF / TP with the type parameter Time, then ET and LD_Q [D: Compiler/Instructions/
+            // IECTimer.cs]. The DLL probes in never.txt refused every shape tried (5/1, 5/2), none with the Time type [I: probe
+            // artifact]. mc7cpu runs them natively (vm.zig iecTimer, templates 679..686) while `ext_timers` is on (default); off
+            // gives the measured DLL verdicts.
+            const timer_ext = (ext_timers and isTimerOp(e.name)) or isNaddrBase(e.name);
+            if (if (timer_ext) null else (neverFor(e.name, has_imm) orelse verdictFor(key))) |v| {
+                if (debug) std.debug.print("  verdict {s} key {s} -> {d}/{d}\n", .{ e.name, key, v[0], v[1] });
                 status = fail(v[0], v[1]);
                 break :stmts;
             }
@@ -781,11 +833,18 @@ pub fn compile(a: std.mem.Allocator, prog: *const dec.Program, code_len: usize) 
             var sel2 = t2;
             if (opIs(s.op, "MOVE_BOOL") or opIs(s.op, "MOVE_BOOL_18") or opIs(s.op, "MOVE_BOOL_81")) sel1 = select.codeToType(1);
             if (opIs(s.op, "FILL_BOOL_BLOCK") or opIs(s.op, "MOVE_BOOL_BLOCK")) sel1 = select.codeToType(1);
+            if (opIs(s.op, "STR_LEN") or opIs(s.op, "STR_FIND") or opIs(s.op, "STR_CHAR")) { // result type first, the String/WString coding selects
+                sel1 = t2;
+                sel2 = null;
+            }
             if (opIs(s.op, "FIND_FIRST_BIT_SET")) {
                 sel1 = t2;
                 sel2 = null;
             }
             tid = select.selectTemplate(row_ptr, sel1, sel2, cc) orelse 0;
+            // CALL of a system block (DLL selector codes 31..34 = the CALL block kinds; templates 102..105): our encoder's
+            // type byte for Block_SFC does not land on the DLL code space, so a CALL takes the SFC template (104) [I: id]
+            if (tid == -1 and opIs(s.op, "CALL")) tid = if (parts.ntypes > 0 and parts.types[0] == 53) 105 else 104; // decoded type code 53 = Block_SFB, 52 = Block_SFC
         }
         if (tid == -1) {
             if (debug) std.debug.print("  select -1: op {s} ntypes {d} types {any}\n", .{ e.name, parts.ntypes, parts.types });
@@ -851,9 +910,22 @@ pub fn compile(a: std.mem.Allocator, prog: *const dec.Program, code_len: usize) 
                 std.debug.print("  blob fail {s} {s}\n", .{ e.name, @errorName(err) });
                 for (ops) |o| std.debug.print("    kind {s} area {d} off {d} dt {d} val {d}\n", .{ @tagName(o.kind), o.area, o.off, o.dt, o.value });
             }
+            if (debug) std.debug.print("  blob fail {s} {s} types {any}\n", .{ e.name, @errorName(err), parts.types });
             status = if (err == error.UnsupportedType) fail(5, 1) else fail(7, 1);
             break :stmts;
         };
+        if (std.mem.endsWith(u8, e.name, "_CMP_STRUCT")) {
+            // the DLL's blob carries a 4th immediate operand (descriptor 0xb4): logic op * 2 + (condition NE), LD 0 / A 1 / O 2 / X 3
+            // (dllc.py compile of LD/A/O/X_CMP_STRUCT =EQ/=NE) [T]
+            const lop: u32 = if (e.name[0] == 'A') 1 else if (e.name[0] == 'O') 2 else if (e.name[0] == 'X') 3 else 0;
+            const ccl: ?u8 = if (parts.cond) |c| condClass(c) else null;
+            const v: u32 = lop * 2 + @intFromBool((ccl orelse 1) == 2);
+            const cnt = em.blobs.items[boff + 1] & 0xffff;
+            if (cnt != 3) { status = fail(7, 1); break :stmts; }
+            em.blobs.items[boff + 1] += 1;
+            em.blobs.items[boff + 2] |= 0xb4 << 24;
+            try em.blobs.append(a, @byteSwap(v));
+        }
         switch (kind) {
             .call => {
                 em.put(0x06000000 | sac);

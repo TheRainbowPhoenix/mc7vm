@@ -23,15 +23,33 @@ pub const CallHost = struct {
     ctx: ?*anyopaque = null,
     resolve: *const fn (ctx: ?*anyopaque, index: u32, hash: u32, tid: u32) bool,
     run: *const fn (ctx: ?*anyopaque, caller: *Memory, rlo: bool, index: u32) CallError!bool,
+    /// NADDR_INDEX_GRANT: data window of the callee-table entry `index` (an instance DB), null = not resolvable.  Optional: without it
+    /// the VM-extension fallback binds z7 DB `index` (tests).  The CPU (cpu.zig) resolves it through the block's CalleeList.
+    grant: ?*const fn (ctx: ?*anyopaque, index: u32, hash: u32) ?[]u8 = null,
+    /// TIA-style system block CALL (`CALL :Block_SFC|SFB idx number`) the VM has no built-in for: the host implements it on the caller's
+    /// call frame (@SC slots / @PC pointer slots, same ABI as FC calls).  Returns false when it does not know the block (-> diag 0x253f).
+    sys: ?*const fn (ctx: ?*anyopaque, m: *Memory, sfb: bool, number: u16) CallError!bool = null,
+    /// byte size of the data a MOVE_STRUCT / *_CMP_STRUCT map id (UDT / system type id) stands for; null = unknown type
+    type_size: ?*const fn (ctx: ?*anyopaque, id: u32) ?usize = null,
 };
 pub const CallFrame = struct { pending: bool = false, index: u32 = 0, hash: u32 = 0 };
 /// @SC slot storage (ctx offsets, blob descriptor 0x5x): 0x2276 Slot8, 0x22b6 Slot16, 0x2336 Slot32, 0x2436 Slot64 .. 0x2636; the callee sees the same bytes as its
 /// @SB slots (0x856 ..).
 pub const sc_base: usize = 0x2276;
-pub const sc_len: usize = 0x3c0;
+/// SB pools Slot8 0x856 .. Slot64 0xa16 .. SlotReal 0xc1a + 8n (DLL compile), up to the @PB slot structs at 3350 (0xd16)
+pub const sc_len: usize = 0xd16 - 0x856;
 pub const sb_base: usize = 0x856;
 
-pub const PSlot = struct { data: []u8 = &.{}, bound: bool = false, ro: bool = false };
+/// @SC call-frame slot accessors for system blocks (ctx offsets as the compile emits them, big-endian like every slot).
+pub const sc_bit: usize = 0x226e;
+pub const sc8: usize = 0x2276;
+pub const sc16: usize = 0x22b6;
+pub const sc32: usize = 0x2336;
+pub const sc64: usize = 0x2436;
+
+/// A native pointer slot.  `data` / `bound` / `ro` are the granted window; `area` / `db` / `boff` the native address the NADDR family
+/// builds before a grant (the DLL's 52-byte slot: +0 flags 0x40 granted, +2 area, +4 DB number, +8 size, +12 bit offset, +16 base).
+pub const PSlot = struct { data: []u8 = &.{}, bound: bool = false, ro: bool = false, area: u16 = 0, db: u16 = 0, boff: u32 = 0, ungranted: bool = false };
 
 /// Presents the assembler's constant pool to the string handlers.  The pool stores a literal as [n][chars (n-1)][0] (leading length byte
 /// incl. +1, trailing 0); the string handlers (as run by the DLL) read S7 strings [max][cur][chars].  Both forms have the same size, so
@@ -70,6 +88,7 @@ pub const Memory = struct {
     /// Index n = class B, 128+n = class A.  `data` is the bound window (slot +16 base, +8 size); `ro` = slot flag 0x80.
     /// Index n = class B (@PB), 128+n = class A (@PL/@PG), 256+n = class C (@PC: the call frame's pointer slots, ctx+10038+52n).
     pslots: [384]PSlot = @splat(.{}),
+
     call: CallFrame = .{},
     call_host: ?*const CallHost = null,
     /// optional host hook for areas the VM does not own (data blocks, peripherals): returns a slice or null
@@ -81,6 +100,27 @@ pub const Memory = struct {
 
     /// Area codes (VPLC-real): 0x81 I, 0x82 Q, 0x83 M, 0x86 %L frame.  VM-internal pseudo areas: 0x7001 native slot ctx storage,
     /// 0x7002 @SG globals, 0x8000+i = window of pointer slot i.
+    pub fn scGetBit(m: *const Memory, n: usize) bool {
+        return m.native[sc_bit + n / 8] >> @intCast(n % 8) & 1 != 0;
+    }
+    pub fn scSetBit(m: *Memory, n: usize, v: bool) void {
+        const b: u8 = @as(u8, 1) << @intCast(n % 8);
+        if (v) m.native[sc_bit + n / 8] |= b else m.native[sc_bit + n / 8] &= ~b;
+    }
+    pub fn scSet(m: *Memory, comptime T: type, n: usize, v: T) void {
+        const base = switch (@sizeOf(T)) { 1 => sc8, 2 => sc16, 4 => sc32, else => sc64 };
+        std.mem.writeInt(T, m.native[base + n * @sizeOf(T) ..][0..@sizeOf(T)], v, .big);
+    }
+    pub fn scGet(m: *const Memory, comptime T: type, n: usize) T {
+        const base = switch (@sizeOf(T)) { 1 => sc8, 2 => sc16, 4 => sc32, else => sc64 };
+        return std.mem.readInt(T, m.native[base + n * @sizeOf(T) ..][0..@sizeOf(T)], .big);
+    }
+    /// @PC.n (the caller's outgoing pointer slot n), null when unbound
+    pub fn pc(m: *Memory, n: usize) ?[]u8 {
+        const s = m.pslots[256 + n];
+        return if (s.bound) s.data else null;
+    }
+
     pub fn area(self: *Memory, a: u16) ?[]u8 {
         return switch (a) {
             0x81 => self.input,
