@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Document><Engineering version="V16" />
+<SW.PlcTagTable ID="9"><AttributeList><Name>Alarms</Name></AttributeList><ObjectList>
+<SW.PlcTag ID="T100"><AttributeList><Name>Alarm1</Name><LogicalAddress>%M10.0</LogicalAddress><DataType>Bool</DataType></AttributeList></SW.PlcTag>
+<SW.PlcTag ID="T101"><AttributeList><Name>Alarm2</Name><LogicalAddress>%M10.1</LogicalAddress><DataType>Bool</DataType></AttributeList></SW.PlcTag>
+<SW.PlcTag ID="T102"><AttributeList><Name>Phase</Name><LogicalAddress>%M10.2</LogicalAddress><DataType>Bool</DataType></AttributeList></SW.PlcTag>
+<SW.PlcTag ID="T103"><AttributeList><Name>Inhibit</Name><LogicalAddress>%M10.3</LogicalAddress><DataType>Bool</DataType></AttributeList></SW.PlcTag>
+<SW.PlcTag ID="T104"><AttributeList><Name>Both</Name><LogicalAddress>%M10.4</LogicalAddress><DataType>Bool</DataType></AttributeList></SW.PlcTag>
+<SW.PlcTag ID="T105"><AttributeList><Name>Latched</Name><LogicalAddress>%M10.5</LogicalAddress><DataType>Bool</DataType></AttributeList></SW.PlcTag>
+</ObjectList></SW.PlcTagTable>
+<SW.Blocks.FB ID="1"><AttributeList><Name>AlarmLad</Name><Number>10</Number><ProgrammingLanguage>LAD</ProgrammingLanguage><MemoryLayout>Standard</MemoryLayout><Interface><Sections xmlns="http://www.siemens.com/automation/Openness/SW/Interface/v4"><Section Name="Input" /><Section Name="Output" /><Section Name="Static" /></Sections></Interface></AttributeList><ObjectList>
+<SW.Blocks.CompileUnit ID="10" CompositionName="CompileUnits"><AttributeList><NetworkSource><FlgNet xmlns="http://www.siemens.com/automation/Openness/SW/NetworkSource/FlgNet/v4"><Parts>
+<Part Name="Contact" UId="21" />
+<Access Scope="GlobalVariable" UId="22"><Symbol><Component Name="Phase" /></Symbol></Access>
+<Part Name="NegatedContact" UId="23" />
+<Access Scope="GlobalVariable" UId="24"><Symbol><Component Name="Inhibit" /></Symbol></Access>
+<Part Name="Coil" UId="25" />
+<Access Scope="GlobalVariable" UId="26"><Symbol><Component Name="Alarm1" /></Symbol></Access>
+</Parts><Wires>
+<Wire UId="100"><Powerrail /><NameCon UId="21" Name="in" /></Wire>
+<Wire UId="101"><IdentCon UId="22" /><NameCon UId="21" Name="operand" /></Wire>
+<Wire UId="102"><NameCon UId="21" Name="out" /><NameCon UId="23" Name="in" /></Wire>
+<Wire UId="103"><IdentCon UId="24" /><NameCon UId="23" Name="operand" /></Wire>
+<Wire UId="104"><NameCon UId="23" Name="out" /><NameCon UId="25" Name="in" /></Wire>
+<Wire UId="105"><IdentCon UId="26" /><NameCon UId="25" Name="operand" /></Wire>
+</Wires></FlgNet></NetworkSource><ProgrammingLanguage>LAD</ProgrammingLanguage></AttributeList></SW.Blocks.CompileUnit>
+<SW.Blocks.CompileUnit ID="11" CompositionName="CompileUnits"><AttributeList><NetworkSource><FlgNet xmlns="http://www.siemens.com/automation/Openness/SW/NetworkSource/FlgNet/v4"><Parts>
+<Part Name="Contact" UId="21" />
+<Access Scope="GlobalVariable" UId="22"><Symbol><Component Name="Alarm1" /></Symbol></Access>
+<Part Name="Contact" UId="23" />
+<Access Scope="GlobalVariable" UId="24"><Symbol><Component Name="Alarm2" /></Symbol></Access>
+<Part Name="Coil" UId="25" />
+<Access Scope="GlobalVariable" UId="26"><Symbol><Component Name="Both" /></Symbol></Access>
+</Parts><Wires>
+<Wire UId="100"><Powerrail /><NameCon UId="21" Name="in" /></Wire>
+<Wire UId="101"><IdentCon UId="22" /><NameCon UId="21" Name="operand" /></Wire>
+<Wire UId="102"><NameCon UId="21" Name="out" /><NameCon UId="23" Name="in" /></Wire>
+<Wire UId="103"><IdentCon UId="24" /><NameCon UId="23" Name="operand" /></Wire>
+<Wire UId="104"><NameCon UId="23" Name="out" /><NameCon UId="25" Name="in" /></Wire>
+<Wire UId="105"><IdentCon UId="26" /><NameCon UId="25" Name="operand" /></Wire>
+</Wires></FlgNet></NetworkSource><ProgrammingLanguage>LAD</ProgrammingLanguage></AttributeList></SW.Blocks.CompileUnit>
+<SW.Blocks.CompileUnit ID="12" CompositionName="CompileUnits"><AttributeList><NetworkSource><FlgNet xmlns="http://www.siemens.com/automation/Openness/SW/NetworkSource/FlgNet/v4"><Parts>
+<Part Name="Contact" UId="21" />
+<Access Scope="GlobalVariable" UId="22"><Symbol><Component Name="Alarm2" /></Symbol></Access>
+<Part Name="SCoil" UId="23" />
+<Access Scope="GlobalVariable" UId="24"><Symbol><Component Name="Latched" /></Symbol></Access>
+</Parts><Wires>
+<Wire UId="100"><Powerrail /><NameCon UId="21" Name="in" /></Wire>
+<Wire UId="101"><IdentCon UId="22" /><NameCon UId="21" Name="operand" /></Wire>
+<Wire UId="102"><NameCon UId="21" Name="out" /><NameCon UId="23" Name="in" /></Wire>
+<Wire UId="103"><IdentCon UId="24" /><NameCon UId="23" Name="operand" /></Wire>
+</Wires></FlgNet></NetworkSource><ProgrammingLanguage>LAD</ProgrammingLanguage></AttributeList></SW.Blocks.CompileUnit>
+</ObjectList></SW.Blocks.FB>
+</Document>

@@ -54,3 +54,8 @@ test "decoder matches the Python disassembler (bins2 references + operator corpu
     std.debug.print("decoded {d} programs, {d} mismatches\n", .{ n, bad });
     try std.testing.expectEqual(@as(usize, 0), bad);
 }
+
+
+
+
+

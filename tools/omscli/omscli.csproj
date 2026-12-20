@@ -1,0 +1,6 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework><Nullable>disable</Nullable><AllowUnsafeBlocks>true</AllowUnsafeBlocks><UseAppHost>false</UseAppHost><HWLD_BIN Condition="'$(HWLD_BIN)'==''">/tmp/hwld/package/bin</HWLD_BIN></PropertyGroup>
+  <ItemGroup>
+    <Reference Include="OMSp_managed_linux"><HintPath>$(HWLD_BIN)/runtimes/linux-x64/lib/net8.0/OMSp_managed_linux.dll</HintPath></Reference>
+  </ItemGroup>
+</Project>

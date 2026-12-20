@@ -1,0 +1,102 @@
+#define _GNU_SOURCE
+#include "vplc_bridge.h"
+#include <fcntl.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <time.h>
+#include <unistd.h>
+#include <pthread.h>
+
+/* from zomsp.h (kept local so this compiles without the z7 tree; the ABI is the one libzomsp exports) */
+typedef struct zomsp_invocation zomsp_invocation;
+typedef struct zomsp_buffer zomsp_buffer;
+typedef uint64_t (*zomsp_stream_validator)(void *, const zomsp_invocation *, const uint8_t *, size_t);
+typedef void (*zomsp_stream_complete)(void *, const zomsp_invocation *, zomsp_buffer *);
+extern int32_t zomsp_stream(struct zomsp_context *, uint32_t, uint32_t, uint32_t, zomsp_stream_validator, zomsp_stream_complete, void *);
+extern int32_t zomsp_object(struct zomsp_context *, uint32_t, uint32_t, uint32_t);
+extern int32_t zomsp_transactions(struct zomsp_context *, uint8_t);
+extern size_t zomsp_buffer_size(const zomsp_buffer *);
+extern intptr_t zomsp_buffer_read(const zomsp_buffer *, size_t, uint8_t *, size_t);
+
+struct vplc_bridge {
+    mc7ctl *ctl;
+    size_t map_len;
+    pthread_mutex_t lock;
+    uint32_t uploads;
+    int32_t last;
+};
+
+vplc_bridge *vplc_bridge_open(const char *path, uint32_t cap) {
+    int fd = open(path, O_RDWR | O_CREAT, 0666);
+    if (fd < 0) return NULL;
+    struct stat;
+    off_t have = lseek(fd, 0, SEEK_END);
+    size_t len = MC7CTL_HEADER_SIZE + (size_t)cap;
+    if ((size_t)have < len && ftruncate(fd, (off_t)len) != 0) { close(fd); return NULL; }
+    if ((size_t)have > len) len = (size_t)have;
+    void *p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (p == MAP_FAILED) return NULL;
+    vplc_bridge *b = calloc(1, sizeof *b);
+    b->ctl = p;
+    b->map_len = len;
+    pthread_mutex_init(&b->lock, NULL);
+    return b;
+}
+void vplc_bridge_close(vplc_bridge *b) { if (b) { munmap(b->ctl, b->map_len); free(b); } }
+mc7ctl *vplc_bridge_ctl(vplc_bridge *b) { return b->ctl; }
+uint32_t vplc_bridge_uploads(const vplc_bridge *b) { return b->uploads; }
+int32_t vplc_bridge_last_result(const vplc_bridge *b) { return b->last; }
+
+static uint64_t now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000; }
+
+int32_t vplc_bridge_post(vplc_bridge *b, uint32_t cmd, const uint8_t *data, uint32_t len, uint32_t timeout_ms) {
+    mc7ctl *k = b->ctl;
+    if (__atomic_load_n(&k->magic, __ATOMIC_ACQUIRE) != MC7CTL_MAGIC) return -1002;
+    if (len > k->payload_capacity || MC7CTL_HEADER_SIZE + (size_t)len > b->map_len) return -1001;
+    pthread_mutex_lock(&b->lock);
+    uint64_t t0 = now_ms();
+    int32_t r = -1000;
+    /* previous request still in flight? */
+    while (__atomic_load_n(&k->ack_seq, __ATOMIC_ACQUIRE) != k->req_seq)
+        if (now_ms() - t0 > timeout_ms) goto out; else usleep(200);
+    if (len) memcpy(MC7CTL_PAYLOAD(k), data, len);
+    k->payload_len = len;
+    k->cmd = cmd;
+    uint32_t seq = k->req_seq + 1;
+    __atomic_store_n(&k->req_seq, seq, __ATOMIC_RELEASE);
+    while (__atomic_load_n(&k->ack_seq, __ATOMIC_ACQUIRE) != seq)
+        if (now_ms() - t0 > timeout_ms) goto out; else usleep(200);
+    r = k->result;
+out:
+    pthread_mutex_unlock(&b->lock);
+    return r;
+}
+
+static uint64_t validate(void *u, const zomsp_invocation *c, const uint8_t *d, size_t n) { (void)u; (void)c; (void)d; (void)n; return 0; }
+
+static void complete(void *u, const zomsp_invocation *c, zomsp_buffer *buf) {
+    (void)c;
+    vplc_bridge *b = u;
+    size_t n = zomsp_buffer_size(buf);
+    uint8_t *img = malloc(n ? n : 1);
+    if (!img) return;
+    zomsp_buffer_read(buf, 0, img, n);
+    b->uploads++;
+    if (n < MC7CTL_FRAME_HEADER || memcmp(img, MC7CTL_FRAME_MAGIC, 8) != 0) { b->last = -1003; free(img); return; }
+    uint32_t len, cmd;
+    memcpy(&len, img + 8, 4); /* LE host */
+    memcpy(&cmd, img + 12, 4);
+    if (MC7CTL_FRAME_HEADER + (size_t)len > n) { b->last = -1004; free(img); return; }
+    b->last = vplc_bridge_post(b, cmd, img + MC7CTL_FRAME_HEADER, len, 10000);
+    free(img);
+}
+
+int32_t vplc_bridge_attach(vplc_bridge *b, struct zomsp_context *ctx, uint32_t rid, uint32_t aid, uint32_t length) {
+    int32_t r = zomsp_object(ctx, rid, 201, 9001);
+    if (r != 0) return r;
+    r = zomsp_transactions(ctx, 1);
+    if (r != 0) return r;
+    return zomsp_stream(ctx, rid, aid, length, validate, complete, b);
+}

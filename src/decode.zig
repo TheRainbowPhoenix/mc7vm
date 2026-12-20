@@ -161,9 +161,10 @@ fn decodeImmediate(r: *Reader, predef: u8, final_operand: bool) DecodeError!Oper
     const kind = v0 & 0xF8;
     const L: usize = v0 & 7;
     if (kind == 0x30) {
+        // 0.0 is `30 00` (the DLL reads L+1 bytes); legacy bare `30` (0.0 followed by an opcode) is still read
         const next_is_opcode = L == 0 and final_operand and r.peek() >= 0xF0 and r.peek() <= 0xFC;
         var payload: []const u8 = &.{};
-        if (L > 0 or (r.peek() > 0 and !next_is_opcode)) payload = try r.take(L + 1);
+        if (L > 0 or (r.peek() > 0 or !legacy_real0) and !next_is_opcode) payload = try r.take(L + 1);
         var raw: [8]u8 = @splat(0);
         @memcpy(raw[0..payload.len], payload);
         if (predef == OT.LReal or L + 1 > 4) {
@@ -358,7 +359,7 @@ fn decodeImmediateLongRef(r: *Reader, predef: u8) DecodeError!Operand {
     const L: usize = hdr & 3;
     const off: usize = @intCast(be(try r.take(L + 1)));
     const buf = r.constants;
-    var o = Operand{ .kind = .imm, .dt = predef, .wire_len = @intCast(r.pos - start) };
+    var o = Operand{ .kind = .imm, .dt = predef, .off = off, .wire_len = @intCast(r.pos - start) };
     if (predef == OT.String) {
         const ln: usize = if (off < buf.len) buf[off] else 0;
         o.cx = .latin1;
@@ -469,8 +470,8 @@ fn tryCandidate(a: std.mem.Allocator, c: Cand, code: []const u8, pos: usize, con
                 const mask: u16 = (@as(u16, 1) << width) - 1;
                 const bits: u8 = @intCast((@as(u16, code[pos + p.a]) >> @as(u4, @intCast(p.b))) & mask);
                 var found: ?u8 = null;
-                for (p.coding) |cd| if (cd.enc == bits) {
-                    found = cd.t;
+                for (p.coding) |cd| if (cd.enc == bits and found == null) {
+                    found = cd.t; // first match: several types can share a coding value (STR_LEN: String / 3 / 2 all 0)
                 };
                 if (found == null) return null;
                 try ops.append(a, .{ .kind = .type_, .dt = found.? });
@@ -509,7 +510,10 @@ fn tryCandidate(a: std.mem.Allocator, c: Cand, code: []const u8, pos: usize, con
             const last = ops.items[ops.items.len - 1];
             if (last.kind == .imm) multiple_count = last.value;
         }
-        pending = null;
+        // a STRING/WSTRING type stays valid for the next ident too (LD_CMP_STR compares two strings of one type)
+        if (pending) |pp| {
+            if (pp != OT.String and pp != OT.WString) pending = null;
+        }
     }
     return r.pos;
 }
@@ -575,7 +579,19 @@ pub fn decodeStatement(a: std.mem.Allocator, code: []const u8, pos: usize, const
     };
 }
 
+/// Legacy blobs (old Zymatik encoder) hold a bare `30` for 0.0; new ones hold `30 00` (what the DLL reads).
+threadlocal var legacy_real0: bool = false;
+
 pub fn decodeAll(a: std.mem.Allocator, code: []const u8, constants: []const u8) DecodeError!Program {
+    legacy_real0 = false;
+    return decodeAllInner(a, code, constants) catch {
+        legacy_real0 = true;
+        defer legacy_real0 = false;
+        return decodeAllInner(a, code, constants);
+    };
+}
+
+fn decodeAllInner(a: std.mem.Allocator, code: []const u8, constants: []const u8) DecodeError!Program {
     var stmts = std.ArrayList(Stmt).empty;
     errdefer stmts.deinit(a);
     var ops = std.ArrayList(Operand).empty;

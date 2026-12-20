@@ -35,6 +35,9 @@ jobs:
       - name: Test
         run: zig build test -Dtarget=${{ matrix.target }} -Dcpu=baseline -Doptimize=ReleaseSafe
 
+      - name: Smoke test installed binaries
+        run: python tests/ci_smoke.py
+
       # Artifact ZIPs do not preserve Unix executable permissions.
       - name: Package Linux binaries
         if: runner.os == 'Linux'

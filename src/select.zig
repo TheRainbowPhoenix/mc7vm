@@ -21,6 +21,12 @@ pub fn altTypeCode(t: u8) ?u8 {
     };
 }
 
+/// an operand type whose selector code is `code` (inverse of typeCode; used for ops where the DLL ignores the real type)
+pub fn codeToType(code: u8) ?u8 {
+    for (tmpl.dll_type_code) |e| if (e.code == code) return e.t;
+    return null;
+}
+
 fn lookup(row: *const tmpl.Row, code: ?u8, cond_class: ?u8) ?i32 {
     for (row.sel) |s| {
         if (code != null and s.code == code.? and (s.id != 0 or s.sub.len > 0)) {

@@ -4,6 +4,7 @@
 //! (handler_table[template_id](operands)) minus the record decoding.  Executable memory comes from mmap.
 const std = @import("std");
 const linux = std.os.linux;
+const builtin = @import("builtin");
 const vm = @import("vm.zig");
 const backend = @import("backend.zig");
 
@@ -12,7 +13,7 @@ pub const Native = struct {
     entry: *const fn (*vm.Ctx) callconv(.c) u32,
 
     pub fn deinit(self: *Native) void {
-        _ = linux.munmap(self.mem.ptr, self.mem.len);
+        if (builtin.os.tag == .linux) _ = linux.munmap(self.mem.ptr, self.mem.len);
     }
 
     pub fn run(self: *const Native, c: *vm.Ctx, max_steps: u64) vm.Result {
@@ -30,6 +31,9 @@ pub const Native = struct {
             try self.buf.appendSlice(self.a, bytes);
         }
         fn imm64(self: *Asm, v: u64) !void {
+            try self.buf.appendSlice(self.a, &std.mem.toBytes(v));
+        }
+        fn imm32(self: *Asm, v: u32) !void {
             try self.buf.appendSlice(self.a, &std.mem.toBytes(v));
         }
         fn rel32(self: *Asm) !usize {
@@ -51,14 +55,52 @@ pub const Native = struct {
     // ---- trampolines (C ABI) the generated code calls
     fn tCall(c: *vm.Ctx, ins: *const backend.Instr) callconv(.c) u32 {
         c.xdesc = ins.xdesc;
-        ins.handler(c, ins.refs) catch |e| {
+        c.eno = ins.eno;
+        vm.invoke(ins.handler, c, ins.refs) catch |e| {
             c.fault = e;
             return 1;
         };
         return 0;
     }
+    fn tJcmp(c: *vm.Ctx, ins: *const backend.Instr) callconv(.c) u32 {
+        c.xdesc = ins.xdesc;
+        c.eno = ins.eno;
+        const taken = vm.jcmpStep(ins.handler, c, ins.refs) catch |e| {
+            c.fault = e;
+            return 1;
+        };
+        return if (taken) 2 else 0;
+    }
+    fn tJin(c: *vm.Ctx, ins: *const backend.Instr) callconv(.c) u32 {
+        c.xdesc = ins.xdesc;
+        const take = vm.jinStep(c, ins.cls, ins.refs, ins.ret_word) catch |e| {
+            c.fault = e;
+            return 1;
+        };
+        return if (take) 2 else 0;
+    }
+    /// JMP_OUT: computed jump.  Returns the target instruction index, 0xFFFFFFFE = not taken (fall through), 0xFFFFFFFF = fault
+    fn tJout(c: *vm.Ctx, ins: *const backend.Instr) callconv(.c) u32 {
+        c.xdesc = ins.xdesc;
+        const t = vm.joutStep(c, ins.cls, ins.refs, ins.nwords) catch |e| {
+            c.fault = e;
+            return 0xFFFFFFFF;
+        };
+        if (t) |wi| {
+            const ti = ins.wmap[wi];
+            if (ti == std.math.maxInt(u32)) {
+                c.fault = error.Abort;
+                return 0xFFFFFFFF;
+            }
+            return ti;
+        }
+        return 0xFFFFFFFE;
+    }
     fn tRlo(c: *vm.Ctx) callconv(.c) u32 {
         return @intFromBool(c.rlo);
+    }
+    fn tRet(c: *vm.Ctx, ins: *const backend.Instr) callconv(.c) u32 {
+        return backend.Module.retStep(ins, c);
     }
     fn tSet(c: *vm.Ctx, v: u32) callconv(.c) void {
         c.rlo = v != 0;
@@ -75,12 +117,24 @@ pub const Native = struct {
         c.budget -= 1;
         return 0;
     }
+    fn tStepFault(c: *vm.Ctx) callconv(.c) void {
+        c.fault = error.StepLimit;
+    }
+    const off_budget: u32 = @offsetOf(vm.Ctx, "budget");
+    const off_rlo: u32 = @offsetOf(vm.Ctx, "rlo");
     fn tLoop(c: *vm.Ctx) callconv(.c) u32 {
         c.loops += 1;
         return tTick(c);
     }
 
+    /// conditional loop-guard (classes 0x0d / 0x0e): 0 = not taken, 1 = budget fault, 2 = taken
+    fn tLoopIf(c: *vm.Ctx, want: u32) callconv(.c) u32 {
+        if (c.rlo != (want != 0)) return 0;
+        return if (tLoop(c) != 0) 1 else 2;
+    }
+
     pub fn build(a: std.mem.Allocator, instrs: []const backend.Instr) !Native {
+        if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return error.UnsupportedPlatform;
         var as = Asm{ .a = a };
         defer as.buf.deinit(a);
         const starts = try a.alloc(usize, instrs.len);
@@ -92,37 +146,67 @@ pub const Native = struct {
         defer fault_fix.deinit(a);
         var ok_fix: std.ArrayList(usize) = .empty;
         defer ok_fix.deinit(a);
+        var step_fix: std.ArrayList(usize) = .empty;
+        defer step_fix.deinit(a);
+        var jt_fix: std.ArrayList(usize) = .empty;
+        defer jt_fix.deinit(a);
         // prologue: push rbx; push r12; sub rsp,8; mov rbx,rdi
         try as.b(&.{ 0x53, 0x41, 0x54, 0x48, 0x83, 0xEC, 0x08, 0x48, 0x89, 0xFB });
         for (instrs, 0..) |*ins, i| {
             starts[i] = as.buf.items.len;
             // step accounting for every instruction
-            try as.b(&.{ 0x48, 0x89, 0xDF }); // mov rdi, rbx
-            try as.callAbs(@intFromPtr(&tTick));
-            try as.b(&.{ 0x85, 0xC0, 0x0F, 0x85 }); // test eax,eax ; jnz fault
-            try fault_fix.append(a, try as.rel32());
+            // inline: cmp qword [rbx+budget],0 ; je step_fault ; dec qword [rbx+budget]
+            try as.b(&.{ 0x48, 0x83, 0xBB });
+            try as.imm32(off_budget);
+            try as.b(&.{ 0x00, 0x0F, 0x84 });
+            try step_fix.append(a, try as.rel32());
+            try as.b(&.{ 0x48, 0xFF, 0x8B });
+            try as.imm32(off_budget);
             switch (ins.kind) {
-                .call, .jcmp => {
+                .call => {
                     try as.b(&.{ 0x48, 0x89, 0xDF, 0x48, 0xBE });
                     try as.imm64(@intFromPtr(ins));
                     try as.callAbs(@intFromPtr(&tCall));
                     try as.b(&.{ 0x85, 0xC0, 0x0F, 0x85 });
                     try fault_fix.append(a, try as.rel32());
-                    if (ins.kind == .jcmp) {
-                        try as.b(&.{ 0x48, 0x89, 0xDF });
-                        try as.callAbs(@intFromPtr(&tRlo));
-                        try as.b(&.{ 0x85, 0xC0, 0x0F, 0x85 }); // jnz target
-                        try fixes.append(a, .{ .at = try as.rel32(), .idx = ins.target });
-                    }
+                },
+                .jin => { // 0 = fall through, 1 = fault, 2 = jump
+                    try as.b(&.{ 0x48, 0x89, 0xDF, 0x48, 0xBE });
+                    try as.imm64(@intFromPtr(ins));
+                    try as.callAbs(@intFromPtr(&tJin));
+                    try as.b(&.{ 0x83, 0xF8, 0x02, 0x0F, 0x84 });
+                    try fixes.append(a, .{ .at = try as.rel32(), .idx = ins.target });
+                    try as.b(&.{ 0x83, 0xF8, 0x01, 0x0F, 0x84 });
+                    try fault_fix.append(a, try as.rel32());
+                },
+                .jout => {
+                    try as.b(&.{ 0x48, 0x89, 0xDF, 0x48, 0xBE });
+                    try as.imm64(@intFromPtr(ins));
+                    try as.callAbs(@intFromPtr(&tJout));
+                    try as.b(&.{ 0x83, 0xF8, 0xFF, 0x0F, 0x84 }); // cmp eax,-1 ; je fault
+                    try fault_fix.append(a, try as.rel32());
+                    try as.b(&.{ 0x83, 0xF8, 0xFE, 0x74, 0x10 }); // cmp eax,-2 ; je +16 (fall through)
+                    try as.b(&.{ 0x48, 0x8D, 0x0D }); // lea rcx,[rip+table]
+                    try jt_fix.append(a, try as.rel32());
+                    try as.b(&.{ 0x48, 0x63, 0x04, 0x81, 0x48, 0x01, 0xC8, 0xFF, 0xE0 }); // movsxd rax,[rcx+rax*4] ; add rax,rcx ; jmp rax
+                },
+                .jcmp => { // 0 = fall through, 1 = fault, 2 = jump
+                    try as.b(&.{ 0x48, 0x89, 0xDF, 0x48, 0xBE });
+                    try as.imm64(@intFromPtr(ins));
+                    try as.callAbs(@intFromPtr(&tJcmp));
+                    try as.b(&.{ 0x83, 0xF8, 0x02, 0x0F, 0x84 });
+                    try fixes.append(a, .{ .at = try as.rel32(), .idx = ins.target });
+                    try as.b(&.{ 0x83, 0xF8, 0x01, 0x0F, 0x84 });
+                    try fault_fix.append(a, try as.rel32());
                 },
                 .jmp => {
                     try as.b(&.{0xE9});
                     try fixes.append(a, .{ .at = try as.rel32(), .idx = ins.target });
                 },
                 .jmp_if, .jmp_ifn => {
-                    try as.b(&.{ 0x48, 0x89, 0xDF });
-                    try as.callAbs(@intFromPtr(&tRlo));
-                    try as.b(&.{ 0x85, 0xC0, 0x0F, if (ins.kind == .jmp_if) 0x85 else 0x84 });
+                    try as.b(&.{ 0x80, 0xBB }); // cmp byte [rbx+rlo],0
+                    try as.imm32(off_rlo);
+                    try as.b(&.{ 0x00, 0x0F, if (ins.kind == .jmp_if) 0x85 else 0x84 });
                     try fixes.append(a, .{ .at = try as.rel32(), .idx = ins.target });
                 },
                 .loop => {
@@ -133,24 +217,37 @@ pub const Native = struct {
                     try as.b(&.{0xE9});
                     try fixes.append(a, .{ .at = try as.rel32(), .idx = ins.target });
                 },
-                .ret_rlo, .tail => {
-                    try as.b(&.{0xE9});
-                    try ok_fix.append(a, try as.rel32());
-                },
-                .ret_clr => { // RET: clear RLO and leave
-                    try as.b(&.{ 0x48, 0x89, 0xDF, 0xBE, 0, 0, 0, 0 });
-                    try as.callAbs(@intFromPtr(&tSet));
-                    try as.b(&.{0xE9});
-                    try ok_fix.append(a, try as.rel32());
-                },
-                .rlo_set, .rlo_clr => {
+                .loop_if, .loop_ifn => {
                     try as.b(&.{ 0x48, 0x89, 0xDF, 0xBE });
-                    try as.b(&std.mem.toBytes(@as(u32, if (ins.kind == .rlo_set) 1 else 0)));
-                    try as.callAbs(@intFromPtr(&tSet));
+                    try as.imm32(if (ins.kind == .loop_if) 1 else 0);
+                    try as.callAbs(@intFromPtr(&tLoopIf));
+                    try as.b(&.{ 0x83, 0xF8, 0x02, 0x0F, 0x84 });
+                    try fixes.append(a, .{ .at = try as.rel32(), .idx = ins.target });
+                    try as.b(&.{ 0x83, 0xF8, 0x01, 0x0F, 0x84 });
+                    try fault_fix.append(a, try as.rel32());
                 },
-                .rlo_not => {
-                    try as.b(&.{ 0x48, 0x89, 0xDF });
-                    try as.callAbs(@intFromPtr(&tNot));
+                .tail => {
+                    try as.b(&.{0xE9});
+                    try ok_fix.append(a, try as.rel32());
+                },
+                .ret_rlo, .ret_clr => { // RET: 0 = fall through, 1 = leave, 2 = continue at target
+                    try as.b(&.{ 0x48, 0x89, 0xDF, 0x48, 0xBE });
+                    try as.imm64(@intFromPtr(ins));
+                    try as.callAbs(@intFromPtr(&tRet));
+                    try as.b(&.{ 0x83, 0xF8, 0x01, 0x0F, 0x84 });
+                    try ok_fix.append(a, try as.rel32());
+                    try as.b(&.{ 0x83, 0xF8, 0x02, 0x0F, 0x84 });
+                    if (ins.target == std.math.maxInt(u32)) try ok_fix.append(a, try as.rel32()) else try fixes.append(a, .{ .at = try as.rel32(), .idx = ins.target });
+                },
+                .rlo_set, .rlo_clr => { // mov byte [rbx+rlo], imm8
+                    try as.b(&.{ 0xC6, 0x83 });
+                    try as.imm32(off_rlo);
+                    try as.b(&.{if (ins.kind == .rlo_set) 1 else 0});
+                },
+                .rlo_not => { // xor byte [rbx+rlo], 1
+                    try as.b(&.{ 0x80, 0xB3 });
+                    try as.imm32(off_rlo);
+                    try as.b(&.{1});
                 },
                 .nop => {},
                 .unsupported => {
@@ -159,6 +256,10 @@ pub const Native = struct {
                 },
             }
         }
+        // step-budget exhausted: record the fault, then leave
+        const step_at = as.buf.items.len;
+        try as.b(&.{ 0x48, 0x89, 0xDF }); // mov rdi, rbx
+        try as.callAbs(@intFromPtr(&tStepFault));
         // fault exit
         const fault_at = as.buf.items.len;
         try as.b(&.{ 0xB8, 1, 0, 0, 0, 0xEB, 0x02 }); // mov eax,1 ; jmp +2
@@ -168,7 +269,17 @@ pub const Native = struct {
         try as.b(&.{ 0x48, 0x83, 0xC4, 0x08, 0x41, 0x5C, 0x5B, 0xC3 });
         for (fixes.items) |f| as.patch(f.at, starts[f.idx]);
         for (fault_fix.items) |f| as.patch(f, fault_at);
+        for (step_fix.items) |f| as.patch(f, step_at);
         for (ok_fix.items) |f| as.patch(f, ok_at);
+        if (jt_fix.items.len != 0) { // jump table of rel32 offsets (instruction index -> native code), for JMP_OUT
+            while (as.buf.items.len % 4 != 0) try as.b(&.{0xCC});
+            const table_at = as.buf.items.len;
+            for (jt_fix.items) |f| as.patch(f, table_at);
+            for (starts) |st| {
+                const off: i32 = @intCast(@as(i64, @intCast(st)) - @as(i64, @intCast(table_at)));
+                try as.b(&std.mem.toBytes(off));
+            }
+        }
         // executable memory
         const len = std.mem.alignForward(usize, as.buf.items.len, 4096);
         const addr = linux.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
