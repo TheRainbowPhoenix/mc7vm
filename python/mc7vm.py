@@ -58,11 +58,15 @@ class Module:
 
 def load(path=None):
     here = os.path.dirname(os.path.abspath(__file__))
-    for p in [path, os.environ.get('MC7VM_LIB'), os.path.join(here, '..', 'zig-out', 'lib', 'libmc7vm.so'),
-              os.path.join(here, 'libmc7vm.so'), 'libmc7vm.so']:
+    # Linux: zig-out/lib/libmc7vm.so; Windows: zig-out/bin/mc7vm.dll (zig build -Dtarget=x86_64-windows)
+    names = ['mc7vm.dll'] if os.name == 'nt' else ['libmc7vm.so']
+    cands = [path, os.environ.get('MC7VM_LIB')]
+    for n in names:
+        cands += [os.path.join(here, '..', 'zig-out', 'lib', n), os.path.join(here, '..', 'zig-out', 'bin', n), os.path.join(here, n), n]
+    for p in cands:
         if p and os.path.exists(p):
             return Lib(os.path.abspath(p))
-    raise FileNotFoundError('libmc7vm.so not found (run `zig build`, or set MC7VM_LIB)')
+    raise FileNotFoundError('%s not found (run `zig build`, or set MC7VM_LIB)' % names[0])
 
 
 class Z7Image:

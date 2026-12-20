@@ -31,7 +31,16 @@ pub const CallHost = struct {
     sys: ?*const fn (ctx: ?*anyopaque, m: *Memory, sfb: bool, number: u16) CallError!bool = null,
     /// byte size of the data a MOVE_STRUCT / *_CMP_STRUCT map id (UDT / system type id) stands for; null = unknown type
     type_size: ?*const fn (ctx: ?*anyopaque, id: u32) ?usize = null,
+    /// layout of a type id: size and leaf members (classic == true: the standard layout, else optimized); null = unknown type
+    type_layout: ?*const fn (ctx: ?*anyopaque, id: u32, classic: bool) ?TypeLayout = null,
+    /// DB n as the running code sees it (standard DB: its classic bytes = z7 DB n; optimized DB: its work memory); null = no DB n
+    db_window: ?*const fn (ctx: ?*anyopaque, n: u16) ?[]u8 = null,
+    /// start values for `dest` (RESET_STRUCT): the bytes of the DB's initial value at the same place when `dest` lies in a DB
+    start_values: ?*const fn (ctx: ?*anyopaque, dest: []const u8) ?[]const u8 = null,
 };
+/// a leaf member of a struct / UDT: byte offset, bit (Bool), byte size (0 = Bool bit)
+pub const Leaf = struct { off: u32, bit: u3 = 0, size: u32 };
+pub const TypeLayout = struct { size: usize, leaves: []const Leaf };
 pub const CallFrame = struct { pending: bool = false, index: u32 = 0, hash: u32 = 0 };
 /// @SC slot storage (ctx offsets, blob descriptor 0x5x): 0x2276 Slot8, 0x22b6 Slot16, 0x2336 Slot32, 0x2436 Slot64 .. 0x2636; the callee sees the same bytes as its
 /// @SB slots (0x856 ..).
@@ -130,8 +139,29 @@ pub const Memory = struct {
             0x08 => if (self.consts.len > 0) self.consts else null,
             0x7001 => &self.native,
             0x7002 => &self.sg,
-            else => if (a >= 0x8000 and a < 0x8180) (if (self.pslots[a - 0x8000].bound) self.pslots[a - 0x8000].data else null) else if (a < 0x100) (if (self.host) |h| h(self.host_ctx, @truncate(a)) else null) else null,
+            else => if (a >= 0x8000 and a < 0x8180) self.slotWindow(a - 0x8000) else if (a < 0x100) (if (self.host) |h| h(self.host_ctx, @truncate(a)) else null) else null,
         };
+    }
+
+    /// Data window of pointer slot n: the granted window, else (an address set by NADDR but not granted) the native address
+    /// itself from its byte offset on -- the DLL reads and writes through such a pointer ([T] tools/diff_naddr.py).
+    fn slotWindow(self: *Memory, n: usize) ?[]u8 {
+        const s = self.pslots[n];
+        if (s.bound) return s.data;
+        if (s.boff % 8 != 0) return null;
+        const d: []u8 = switch (s.area) {
+            0x81 => self.input,
+            0x82 => self.output,
+            0x83 => self.merker,
+            0x86 => self.local,
+            0x84 => blk: {
+                if (self.call_host) |h| if (h.db_window) |f| if (f(h.ctx, s.db)) |w| break :blk w;
+                break :blk self.dbSlice(s.db) orelse return null;
+            },
+            else => return null,
+        };
+        const first: usize = s.boff / 8;
+        return if (first <= d.len) d[first..] else null;
     }
 
     /// Bind pointer slot `@PB.n` (class B) / `@PL|@PG|@PC.n` (class A) to a data window, like the DLL's NADDR_*/ADDOFF_GRANT write the

@@ -81,17 +81,30 @@ pub fn main(init: std.process.Init) !void {
     var ctx = mc7.vm.Ctx{ .mem = &memory, .rlo = rlo };
     const r = module.run(&ctx, 10_000_000);
     std.debug.print("backend={s} rlo={d} fault={any} steps={d}\n", .{ @tagName(module.kind), @intFromBool(r.rlo), r.fault, r.steps });
+    if (r.fault) |fe| if (fe == error.Unimplemented) std.debug.print("unimplemented template {d} {s}\n", .{ mc7.vm.last_unimpl, templateName(mc7.vm.last_unimpl) });
     std.debug.print("local[0..{d}] = {x}\n", .{ dump_n, local[0..@min(dump_n, local.len)] });
     std.debug.print("pb4[0..{d}] = {x}\n", .{ dump_n, pb4[0..@min(dump_n, pb4.len)] });
     if (repeat > 0) {
-        const t0 = mc7.host.nowNs();
+        const t0 = mc7.os.monoNs();
         var tot: u64 = 0;
         for (0..repeat) |_| {
             var cx = mc7.vm.Ctx{ .mem = &memory, .rlo = rlo };
             tot += module.run(&cx, 10_000_000).steps;
         }
-        const ns = mc7.host.nowNs() - t0;
+        const ns: u64 = mc7.os.monoNs() - t0;
         std.debug.print("bench {s}: {d} runs, {d} steps, {d} ns/step\n", .{ @tagName(module.kind), repeat, tot, ns / @max(tot, 1) });
     }
     if (z7_path) |p| try cwd.writeFile(io, .{ .sub_path = p, .data = flat });
+}
+
+fn templateName(id: usize) []const u8 {
+    for (mc7.tmpl.rows) |row| {
+        if (row.imm == @as(i32, @intCast(id))) return row.name;
+        for (row.sel) |sl| {
+            if (sl.id == id) return row.name;
+            for (sl.sub) |kv| if (kv[1] == id) return row.name;
+        }
+        for (row.sel3) |tr| if (tr[2] == id) return row.name;
+    }
+    return "?";
 }

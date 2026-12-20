@@ -12,7 +12,9 @@ const dec = @import("decode.zig");
 const compile = @import("compile.zig");
 const vm = @import("vm.zig");
 
-pub const Kind = enum { threaded, predecoded, x64 };
+/// x64_win64: the x64 backend generated for the Microsoft x64 calling convention (what Windows uses).  On Windows it is the same as
+/// .x64; on Linux it runs the Win64 code path (Win64 trampolines) so that path is tested without a Windows machine.
+pub const Kind = enum { threaded, predecoded, x64, x64_win64 };
 
 /// status of the last rejected `Module.load` (code 0xff = the decoder failed), for hosts that report compile errors (cpu.zig)
 pub threadlocal var last_reject: compile.Status = .{};
@@ -32,6 +34,7 @@ pub const Instr = struct {
     ret_word: u32 = 0,
     wmap: []const u32 = &.{},
     nwords: u32 = 0,
+    tid: u32 = 0,
 };
 
 pub const Module = struct {
@@ -43,10 +46,12 @@ pub const Module = struct {
     refs_arena: []vm.Ref = &.{},
     wmap: []u32 = &.{},
     x64: ?@import("x64.zig").Native = null,
+    x64w: ?@import("x64.zig").NativeFor(.win64) = null,
     status: compile.Status = .{},
 
     pub fn deinit(self: *Module) void {
         if (self.x64) |*n| n.deinit();
+        if (self.x64w) |*n| n.deinit();
         self.a.free(self.instrs);
         self.a.free(self.refs_arena);
         self.a.free(self.wmap);
@@ -71,12 +76,15 @@ pub const Module = struct {
         var m = Module{ .a = a, .kind = kind, .code_len = @intCast(code.len), .compiled = c };
         errdefer m.deinit();
         if (kind != .threaded) try m.predecode();
-        if (kind == .x64) {
-            if (builtin.cpu.arch == .x86_64 and builtin.os.tag == .linux) {
+        if (kind == .x64 or kind == .x64_win64) {
+            if (builtin.cpu.arch == .x86_64 and (builtin.os.tag == .linux or builtin.os.tag == .windows)) {
                 const x = @import("x64.zig");
-                m.x64 = x.Native.build(a, m.instrs) catch null; // JMP_OUT goes through a native jump table
+                if (kind == .x64_win64 and x.host_abi != .win64)
+                    m.x64w = x.NativeFor(.win64).build(a, m.instrs) catch null
+                else
+                    m.x64 = x.Native.build(a, m.instrs) catch null; // JMP_OUT goes through a native jump table
             }
-            if (m.x64 == null) m.kind = .predecoded;
+            if (m.x64 == null and m.x64w == null) m.kind = .predecoded;
         }
         return m;
     }
@@ -116,9 +124,10 @@ pub const Module = struct {
                     var tmp: [16]vm.Ref = undefined;
                     // 0x0c loop-guard blob is [sac, target]: no operand list (JMP_IN / JMP_OUT share the classes but carry an operand)
                     const loopc = (cls == 0x0c or cls == 0x0d or cls == 0x0e) and !jio;
-                    const n = if (loopc) 0 else vm.parseBlob(b[boff..], lead, &tmp);
+                    const n = if (loopc) 0 else vm.parseRecord(b[boff..], lead, id, &tmp);
                     nrefs += n;
-                    ins.xdesc = if (loopc) 0 else b[boff + lead + 2];
+                    ins.tid = id;
+                    ins.xdesc = if (loopc) 0 else b[boff + lead + vm.staticLead(id) + 2];
                     ins.handler = vm.handlerFor(id);
                     ins.kind = if (jio) (if (id == 987) .jin else .jout) else switch (cls) {
                         0x0b => if (id == 817) .ret_rlo else .ret_clr,
@@ -139,8 +148,8 @@ pub const Module = struct {
                     };
                     ins.refs.len = n;
                     ins.boff = boff;
-                    ins.xdesc = if (loopc) 0 else b[boff + lead + 2];
-                    ins.eno = !loopc and b[boff + lead + 1] & 0x80000000 != 0;
+                    ins.xdesc = if (loopc) 0 else b[boff + lead + vm.staticLead(id) + 2];
+                    ins.eno = !loopc and b[boff + lead + vm.staticLead(id) + 1] & 0x80000000 != 0;
                     ins.target = if (cls == 0x12 or (jio and id == 987)) b[boff] else if (loopc) b[boff + 1] else 0;
                     ins.cls = @intCast(cls);
                     if (jio and id == 987) ins.ret_word = b[boff + 1];
@@ -184,7 +193,7 @@ pub const Module = struct {
                     const boff: usize = ins.boff;
                     const lead: usize = if (ins.kind == .jcmp) 1 else if (ins.kind == .jin) 2 else 0;
                     const n = ins.refs.len;
-                    if (ins.kind != .loop and ins.kind != .loop_if and ins.kind != .loop_ifn) _ = vm.parseBlob(b[boff..], lead, self.refs_arena[ai..][0..n]);
+                    if (ins.kind != .loop and ins.kind != .loop_if and ins.kind != .loop_ifn) _ = vm.parseRecord(b[boff..], lead, ins.tid, self.refs_arena[ai..][0..n]);
                     ins.refs = self.refs_arena[ai..][0..n];
                     ai += n;
                 },
@@ -240,6 +249,7 @@ pub const Module = struct {
     fn runInner(self: *const Module, c: *vm.Ctx, max_steps: u64) vm.Result {
         if (self.kind == .threaded) return vm.run(.{ .words = self.compiled.words, .blobs = self.compiled.blobs }, c, max_steps);
         if (self.x64) |*n| return n.run(c, max_steps);
+        if (self.x64w) |*n| return n.run(c, max_steps);
         return self.runPredecoded(c, max_steps);
     }
 

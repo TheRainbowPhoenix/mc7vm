@@ -14,4 +14,5 @@ pub const oms = @import("oms.zig");
 pub const cpu = @import("cpu.zig");
 pub const store = @import("store.zig");
 pub const ctl = @import("ctl.zig");
+pub const os = @import("os.zig");
 pub const host = @import("host.zig");

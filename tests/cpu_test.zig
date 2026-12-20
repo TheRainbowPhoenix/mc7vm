@@ -20,7 +20,7 @@ test "cpu: lab .app (OB123 + 18 FC + 19 FB + 14 instance DBs) runs identically o
     const payload = @embedFile("data/lab.oms");
     var ref: ?[]u8 = null;
     defer if (ref) |r| a.free(r);
-    for ([_]mc7.backend.Kind{ .threaded, .predecoded, .x64 }) |kind| {
+    for ([_]mc7.backend.Kind{ .threaded, .predecoded, .x64, .x64_win64 }) |kind| {
         var cpu = Cpu.init(a, kind);
         defer cpu.deinit();
         try cpu.install(payload);
@@ -313,7 +313,7 @@ test "cpu: process image - OB1 (user FC1 logic) and OB123 (M4.0 variant), output
 
 test "cpu: ST project 'station' (zymatik -> st2oms): pumps, CASE, ARRAY ring buffer, analog in/out, all backends" {
     const a = std.testing.allocator;
-    for ([_]mc7.backend.Kind{ .threaded, .predecoded, .x64 }) |kind| {
+    for ([_]mc7.backend.Kind{ .threaded, .predecoded, .x64, .x64_win64 }) |kind| {
         var cpu = Cpu.init(a, kind);
         defer cpu.deinit();
         try cpu.install(@embedFile("data/station.oms"));
@@ -337,4 +337,54 @@ test "cpu: ST project 'station' (zymatik -> st2oms): pumps, CASE, ARRAY ring buf
         for (0..4) |i| try std.testing.expectEqual(@as(f32, 50.0), @as(f32, @bitCast(std.mem.readInt(u32, db1[4 + 4 * i ..][0..4], .big)))); // history[0..3]
         try std.testing.expectEqual(@as(usize, 0), cpu.diag.items.len);
     }
+}
+
+test "cpu: UDT type layout from the type objects; MOVE_STRUCT / CMP_STRUCT of a UDT through pointers into an optimized DB" {
+    const a = std.testing.allocator;
+    var cpu = Cpu.init(a, .predecoded);
+    defer cpu.deinit();
+    try cpu.install(@embedFile("data/plcsim_project4.oms"));
+    // "User_data_type_1" (Bool, Bool, Int, Array[0..1] of Byte, Real): optimized 12 / classic 10 bytes, as stored in the DB's
+    // Array-of-UDT entries (PLCSIM_STORE_FORMAT.md 5c)
+    const t = cpu.typeInfo(0x91000001) orelse return error.NoType;
+    try std.testing.expectEqual(@as(u32, 12), t.size);
+    try std.testing.expectEqual(@as(u32, 10), t.csize);
+    try std.testing.expectEqual(@as(usize, 6), t.leaves.len);
+    const flat = try image(a, 8);
+    defer a.free(flat);
+    try cpu.startup(flat, &.{}, true);
+    _ = try cpu.scan(flat);
+    const z = flat[z7.db_start + 3 * z7.db_size ..];
+    try std.testing.expectEqual(@as(i16, 69), std.mem.readInt(i16, z[0x47a..0x47c], .big)); // Static_1[0].int before
+    for ([_]mc7.backend.Kind{ .threaded, .x64, .x64_win64 }) |kind| {
+        // NADDR_GRANT{WRITE} 12 @PL.0 DB3 0x160 (Static_2[1,1]) / @PL.1 DB3 0x124 (Static_1[0]); MOVE_STRUCT DW#16#91000001 [@PL.1] [@PL.0];
+        // LD_CMP_STRUCT =EQ DW#16#91000001 [@PL.1] [@PL.0]; ST %Q0.0   (tools/dllc.py; the DLL compiles it, status 0)
+        const code = try hex(a, "f912200c580120032084210b00f912200c580520032084210920f0082391000001e808e800f8b0002391000001e808e8001a6800");
+        defer a.free(code);
+        var m = try mc7.backend.Module.load(a, kind, code, &.{});
+        defer m.deinit();
+        std.mem.writeInt(i16, z[0x47a..0x47c], 69, .big);
+        _ = try cpu.scan(flat);
+        cpu.piq[0] = 0;
+        const r = cpu.runModule(flat, &m);
+        try std.testing.expect(r.fault == null);
+        try std.testing.expectEqual(@as(u8, 1), cpu.piq[0] & 1); // equal after the move
+        _ = try cpu.scan(flat);
+        try std.testing.expectEqual(@as(i16, 67), std.mem.readInt(i16, z[0x47a..0x47c], .big)); // Static_1[0].int = Static_2[1,1].int
+        try std.testing.expectApproxEqAbs(@as(f32, 42.67), @as(f32, @bitCast(std.mem.readInt(u32, z[0x47e..0x482], .big))), 1e-4);
+        // RESET_STRUCT DW#16#91000001 [@PL.1] -> Static_1[0] back to its start values (the DB's initial value there): int 69
+        const rcode = try hex(a, "f912200c580520032084210920f00c2391000001e808");
+        defer a.free(rcode);
+        var rm = try mc7.backend.Module.load(a, kind, rcode, &.{});
+        defer rm.deinit();
+        try std.testing.expect(cpu.runModule(flat, &rm).fault == null);
+        _ = try cpu.scan(flat);
+        try std.testing.expectEqual(@as(i16, 69), std.mem.readInt(i16, z[0x47a..0x47c], .big));
+    }
+}
+
+fn hex(a: std.mem.Allocator, h: []const u8) ![]u8 {
+    const out = try a.alloc(u8, h.len / 2);
+    _ = try std.fmt.hexToBytes(out, h);
+    return out;
 }

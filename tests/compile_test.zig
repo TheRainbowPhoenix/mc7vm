@@ -186,6 +186,7 @@ test "compile call sequences (CALL_INDEX / CALL_EXECUTE / CALL_FRAME_CLEAR, @SC 
     defer compile.strict_dll = false;
     try runCorpus(@embedFile("data/calls_corpus.jsonl"), "calls");
     try runCorpus(@embedFile("data/naddr_corpus.jsonl"), "naddr");
+    try runCorpus(@embedFile("data/struct_corpus.jsonl"), "structs");
 }
 
 test "compile whole programs vs DLL record streams" {

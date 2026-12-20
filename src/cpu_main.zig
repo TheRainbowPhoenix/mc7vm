@@ -6,7 +6,10 @@
 const std = @import("std");
 const mc7 = @import("mc7vm");
 
-const host = mc7.host;
+const osl = mc7.os;
+fn nowNs() u64 {
+    return osl.monoNs();
+}
 
 /// Execute one control-block request (include/mc7ctl.h).  Returns the result word.
 fn command(a: std.mem.Allocator, k: *mc7.ctl.Ctl, cmd: mc7.ctl.Cmd, cpu: *mc7.cpu.Cpu, flash: *mc7.store.Flash, flat: []u8, running: *bool, agg: *mc7.cpu.ScanStat) !i32 {
@@ -129,12 +132,12 @@ pub fn main(init: std.process.Init) !void {
 
     // shm (same layout/size as z7's storage.zig)
     const total = mc7.mem.z7.db_start + max_dbs * mc7.mem.z7.db_size;
-    const shm_mapping = try host.Mapping.open(a, shm, total);
+    const shm_mapping = try osl.Mapping.open(a, shm, total);
     defer shm_mapping.deinit();
     const flat = shm_mapping.bytes;
     var ctl: ?*mc7.ctl.Ctl = null;
-    const ctl_mapping: ?host.Mapping = if (ctl_path) |cp|
-        try host.Mapping.open(a, cp, mc7.ctl.header_size + ctl_capacity)
+    const ctl_mapping: ?osl.Mapping = if (ctl_path) |cp|
+        try osl.Mapping.open(a, cp, mc7.ctl.header_size + ctl_capacity)
     else
         null;
     defer if (ctl_mapping) |mapping| mapping.deinit();
@@ -149,7 +152,7 @@ pub fn main(init: std.process.Init) !void {
         }
         k.payload_capacity = @intCast(ctl_capacity);
         k.ack_seq = @atomicLoad(u32, &k.req_seq, .acquire); // requests from before this start are dropped
-        k.cpu_pid = host.pid();
+        k.cpu_pid = @intCast(osl.getpid());
         k.cycle_us = @intCast(cycle_us);
         k.state = @intFromEnum(mc7.ctl.State.boot);
         @atomicStore(u32, &k.magic, mc7.ctl.magic, .release);
@@ -168,14 +171,14 @@ pub fn main(init: std.process.Init) !void {
     for (cpu.blocks.items) |b| nb[@intFromEnum(b.kind)] += 1;
     std.debug.print("boot: {d} object files, OB {d} FC {d} FB {d} DB {d}, compile rejected {d}, {s} restart, backend {s}\n", .{ nobj, nb[0], nb[2], nb[3], cpu.dbs.items.len, rejected, if (retain.len == 0) "cold" else "warm", @tagName(kind) });
 
-    const t0 = host.nowNs();
+    const t0 = nowNs();
     var n: u64 = 0;
     var agg: mc7.cpu.ScanStat = .{};
     var running = true;
     var diag_seen: u64 = cpu.diag_total;
     if (ctl) |k| publish(k, &cpu, rejected, &agg, 0, running, &diag_seen);
     while (true) {
-        const ts = host.nowNs();
+        const ts = nowNs();
         if (ctl) |k| if (k.pending()) |cmd| {
             const r = command(a, k, cmd, &cpu, &flash, flat, &running, &agg) catch -1;
             k.ack(r);
@@ -194,16 +197,16 @@ pub fn main(init: std.process.Init) !void {
             agg.steps += s.steps;
             n += 1;
         }
-        if (ctl) |k| publish(k, &cpu, rejected, &agg, @intCast((host.nowNs() - ts) / 1000), running, &diag_seen);
+        if (ctl) |k| publish(k, &cpu, rejected, &agg, @intCast((nowNs() - ts) / 1000), running, &diag_seen);
         if (seconds > 0) {
-            if (@as(f64, @floatFromInt(host.nowNs() - t0)) / 1e9 >= seconds) break;
+            if (@as(f64, @floatFromInt(nowNs() - t0)) / 1e9 >= seconds) break;
         } else if (n >= cycles) break;
         const period: u64 = if (cycle_us > 0) cycle_us else if (!running) 250 else 0; // STOP: poll the control block every 250 us
         if (period > 0) {
-            host.sleepUntil(ts + period * 1000);
+            osl.sleepUntil(ts + period * 1000);
         }
     }
-    const el = @as(f64, @floatFromInt(host.nowNs() - t0)) / 1e9;
+    const el = @as(f64, @floatFromInt(nowNs() - t0)) / 1e9;
     n = @max(n, 1);
     std.debug.print("ran {d} cycles in {d:.3} s: {d} OB runs, {d} calls, {d} faults, {d} steps ({d:.1} us/cycle)\n", .{ n, el, agg.obs, agg.calls, agg.faults, agg.steps, el * 1e6 / @as(f64, @floatFromInt(n)) });
     for (cpu.diag.items) |d| std.debug.print("  diag {d} {s}{d}\n", .{ d.code, @tagName(d.kind), d.number });

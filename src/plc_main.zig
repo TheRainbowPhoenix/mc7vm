@@ -6,7 +6,13 @@
 const std = @import("std");
 const mc7 = @import("mc7vm");
 
-const host = mc7.host;
+fn nowNs() u64 {
+    return mc7.os.monoNs();
+}
+
+fn sleepUntil(ns: u64) void {
+    mc7.os.sleepUntil(ns);
+}
 
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
@@ -48,13 +54,13 @@ pub fn main(init: std.process.Init) !void {
     defer prog.deinit();
 
     const total = mc7.mem.z7.db_start + max_dbs * mc7.mem.z7.db_size;
-    const mapping = try host.Mapping.open(a, shm, total);
+    const mapping = try mc7.os.Mapping.open(a, shm, total);
     defer mapping.deinit();
     const flat = mapping.bytes;
 
     const cycle_ns: u64 = @as(u64, cycle_override orelse prog.cycle_us) * 1000;
     std.debug.print("mc7plc: {s}  backend={s}  shm={s} ({d} KiB, {d} DBs)  cycle={d} us\n", .{ prog.parsed.value.name, @tagName(kind), shm, total / 1024, max_dbs, cycle_ns / 1000 });
-    const t_start = host.nowNs();
+    const t_start = nowNs();
     var next = t_start + cycle_ns;
     var win_start = t_start;
     var win_scans: u64 = 0;
@@ -63,12 +69,12 @@ pub fn main(init: std.process.Init) !void {
     var overruns: u64 = 0;
     var total_scans: u64 = 0;
     while (true) {
-        const t0 = host.nowNs();
+        const t0 = nowNs();
         const st = prog.scan(flat) catch |e| {
             std.debug.print("scan fault: {s} (vm fault {any})\n", .{ @errorName(e), prog.last_err });
             return;
         };
-        const t1 = host.nowNs();
+        const t1 = nowNs();
         const dt = t1 - t0;
         win_busy += dt;
         win_max = @max(win_max, dt);
@@ -79,10 +85,10 @@ pub fn main(init: std.process.Init) !void {
                 overruns += 1;
                 next = t1;
             }
-            host.sleepUntil(next);
+            sleepUntil(next);
             next += cycle_ns;
         }
-        const now = host.nowNs();
+        const now = nowNs();
         if ((now - win_start) / 1_000_000 >= stats_ms) {
             const secs = @as(f64, @floatFromInt(now - win_start)) / 1e9;
             std.debug.print("{d:>9.0} scans/s  avg {d:>6.2} us  max {d:>7.2} us  overruns {d}  (last: {d} nodes, {d} calls, {d} vm steps)\n", .{

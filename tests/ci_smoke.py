@@ -36,8 +36,7 @@ with tempfile.TemporaryDirectory(prefix="mc7vm smoke ") as tmp:
     block.write_bytes(bytes.fromhex("f02009981898089810"))
     out = run("mc7run", "--backend", "x64", "--repeat", "2", block)
     require("fault=null" in out and "bench " in out, "runner or benchmark failed")
-    if os.name == "nt":
-        require("backend=predecoded" in out, "Windows must use the interpreter fallback")
+    require("backend=x64" in out, "Native JIT must run on both x86-64 CI platforms")
 
     package = work / "package é.json"
     package.write_text(json.dumps({

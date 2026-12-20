@@ -187,6 +187,20 @@ fn ptrFault(e: Fault, refs: []const Ref) Fault {
     return e;
 }
 
+/// Templates whose blob starts with static operands (mode-3 idents) in front of the statement address [D: DLL compile]:
+/// NADDR_GRANT 39, NADDR_GRANT_LEN 49, MOVE_NADDR_GRANT 54 (the length).  They reach the handler as leading immediate refs.
+pub fn staticLead(id: u32) usize {
+    return switch (id) {
+        39, 49, 54 => 1,
+        else => 0,
+    };
+}
+/// parseBlob for a template record: static leading operands first (as immediates), then the operand list
+pub fn parseRecord(blob: []const u32, lead: usize, id: u32, out: []Ref) usize {
+    const sl = staticLead(id);
+    for (0..@min(sl, out.len)) |k| out[k] = .{ .kind = .imm, .imm = blob[lead + k], .size = 4 };
+    return sl + parseBlob(blob, lead + sl, out[sl..]);
+}
 /// Parse the operand list of a blob (skipping `lead` leading words).
 pub fn parseBlob(blob: []const u32, lead: usize, out: []Ref) usize {
     const hdr = blob[lead + 1];
@@ -1067,20 +1081,52 @@ fn strInt(c: *Ctx, r: Ref) Fault!i64 {
     };
 }
 const StrFn = enum { len, left, right, mid, concat, insert, delete, replace, find };
-/// STR_LEN / LEFT / RIGHT / MID / CONCAT / INSERT / DELETE / REPLACE / FIND (templates 996..1012, String).  Operands in row order: dest,
-/// then the inputs.  Semantics checked against the DLL under unicorn (tools/x86_oracle/diff_str_fn.py): results are cut to the
-/// destination's max length; inputs are read before the destination is written (aliasing safe).
+/// a String (W = 1: u8 max, u8 len, chars) or WString (W = 2: u16 max, u16 len, u16 chars, big-endian) operand
+const GStr = struct {
+    mx: usize,
+    len: usize,
+    at: []u8,
+    fn char(g: GStr, comptime W: usize, i: usize) u16 {
+        return if (W == 1) g.at[2 + i] else std.mem.readInt(u16, g.at[4 + 2 * i ..][0..2], .big);
+    }
+};
+fn gstrView(c: *Ctx, r: Ref, comptime W: usize) Fault!?GStr {
+    if (W == 1) {
+        const v = (try strView(c, r)) orelse return null;
+        return .{ .mx = v.mx, .len = v.len, .at = v.at };
+    }
+    if (r.kind != .mem) return error.BadOperand;
+    const a = try areaSlice(c, r.area);
+    if (r.off + 4 > a.len) return error.Abort;
+    const mx: usize = std.mem.readInt(u16, a[r.off..][0..2], .big);
+    const ln: usize = std.mem.readInt(u16, a[r.off + 2 ..][0..2], .big);
+    if (ln > mx) return error.Abort; // [I: as String]
+    if (r.off + 4 + 2 * mx > a.len) return error.Abort;
+    return .{ .mx = mx, .len = ln, .at = a[r.off .. r.off + 4 + 2 * mx] };
+}
+fn gstrChars(g: GStr, comptime W: usize, out: []u16) []u16 {
+    for (0..g.len) |i| out[i] = g.char(W, i);
+    return out[0..g.len];
+}
+/// STR_LEN / LEFT / RIGHT / MID / CONCAT / INSERT / DELETE / REPLACE / FIND (templates 996..1013: String even, WString odd).  Operands in
+/// row order: dest, then the inputs.  String semantics checked against the DLL under unicorn (tools/diff_str_fn.py): results are cut to
+/// the destination's max length; inputs are read before the destination is written (aliasing safe).  WString: the same on 16-bit chars.
 fn strFn(comptime f: StrFn) Handler {
+    return strFnW(f, 1);
+}
+fn strFnW(comptime f: StrFn, comptime W: usize) Handler {
     return &struct {
         fn run(c: *Ctx, o: []const Ref) Fault!void {
+            var xb: [16384]u16 = undefined;
+            var yb: [16384]u16 = undefined;
             if (f == .len or f == .find) {
-                const a = (try strView(c, o[1])) orelse return;
-                var r: i64 = a.len;
+                const a = (try gstrView(c, o[1], W)) orelse return;
+                var r: i64 = @intCast(a.len);
                 if (f == .find) {
-                    const b = (try strView(c, o[2])) orelse return;
-                    const x = a.at[2..][0..a.len];
-                    const y = b.at[2..][0..b.len];
-                    r = if (y.len == 0) 0 else if (std.mem.indexOf(u8, x, y)) |i| @intCast(i + 1) else 0;
+                    const b = (try gstrView(c, o[2], W)) orelse return;
+                    const x = gstrChars(a, W, &xb);
+                    const y = gstrChars(b, W, &yb);
+                    r = if (y.len == 0) 0 else if (std.mem.indexOf(u16, x, y)) |i| @intCast(i + 1) else 0;
                 }
                 return switch (o[0].size) {
                     1 => setInt(u8, c, o[0], @intCast(r)),
@@ -1089,18 +1135,19 @@ fn strFn(comptime f: StrFn) Handler {
                     else => setInt(i16, c, o[0], @intCast(r)),
                 };
             }
-            const d = (try strView(c, o[0])) orelse return;
+            const d = (try gstrView(c, o[0], W)) orelse return;
             if (c.mem.isRo(o[0].area)) return error.BadOperand;
-            const a = (try strView(c, o[1])) orelse return;
-            var buf: [512]u8 = undefined;
+            const a = (try gstrView(c, o[1], W)) orelse return;
+            var buf: [32768]u16 = undefined;
             var n: usize = 0;
-            const x = a.at[2..][0..a.len];
+            const x = gstrChars(a, W, &xb);
             switch (f) {
                 .concat => {
-                    const b = (try strView(c, o[2])) orelse return;
+                    const b = (try gstrView(c, o[2], W)) orelse return;
+                    const y = gstrChars(b, W, &yb);
                     @memcpy(buf[0..x.len], x);
-                    @memcpy(buf[x.len..][0..b.len], b.at[2..][0..b.len]);
-                    n = x.len + b.len;
+                    @memcpy(buf[x.len..][0..y.len], y);
+                    n = x.len + y.len;
                 },
                 .left, .right => {
                     const l = try strInt(c, o[2]);
@@ -1121,11 +1168,11 @@ fn strFn(comptime f: StrFn) Handler {
                     }
                 },
                 .insert => {
-                    const b = (try strView(c, o[2])) orelse return;
+                    const b = (try gstrView(c, o[2], W)) orelse return;
+                    const y = gstrChars(b, W, &yb);
                     const p = try strInt(c, o[3]);
                     if (p >= 0) {
                         const at: usize = @min(@as(usize, @intCast(p)), x.len);
-                        const y = b.at[2..][0..b.len];
                         @memcpy(buf[0..at], x[0..at]);
                         @memcpy(buf[at..][0..y.len], y);
                         @memcpy(buf[at + y.len ..][0 .. x.len - at], x[at..]);
@@ -1141,16 +1188,16 @@ fn strFn(comptime f: StrFn) Handler {
                         if (p <= x.len) {
                             const st: usize = @intCast(p - 1);
                             const k = @min(@as(usize, @intCast(l)), x.len - st);
-                            @memcpy(buf[st .. x.len - k], x[st + k ..]);
+                            std.mem.copyForwards(u16, buf[st .. x.len - k], x[st + k ..]);
                             n = x.len - k;
                         }
                     }
                 },
                 .replace => {
-                    const b = (try strView(c, o[2])) orelse return;
+                    const b = (try gstrView(c, o[2], W)) orelse return;
+                    const y = gstrChars(b, W, &yb);
                     const p = try strInt(c, o[3]);
                     const l = try strInt(c, o[4]);
-                    const y = b.at[2..][0..b.len];
                     if (l >= 0 and p > 0) {
                         const st: usize = @min(@as(usize, @intCast(p - 1)), x.len);
                         const k: usize = @min(@as(usize, @intCast(l)), x.len - st);
@@ -1163,8 +1210,13 @@ fn strFn(comptime f: StrFn) Handler {
                 else => unreachable,
             }
             const m = @min(n, d.mx);
-            @memcpy(d.at[2..][0..m], buf[0..m]);
-            d.at[1] = @intCast(m);
+            if (W == 1) {
+                for (0..m) |i| d.at[2 + i] = @truncate(buf[i]);
+                d.at[1] = @intCast(m);
+            } else {
+                for (0..m) |i| std.mem.writeInt(u16, d.at[4 + 2 * i ..][0..2], buf[i], .big);
+                std.mem.writeInt(u16, d.at[2..4], @intCast(m), .big);
+            }
         }
     }.run;
 }
@@ -1198,6 +1250,52 @@ fn strCmp(c: *Ctx, o: []const Ref, comptime kind: u8) Fault!void {
     }
 }
 
+/// *_CMP / JMP_CMP on Offset (code 18), ARef (19), Pointer (20), Any (21): byte strings of 3 / 4 / 6 / 10 bytes.  Measured on the DLL
+/// (tools/diff_cmpraw.py): all bytes count for EQ / NE; LT..GE order the tail big-endian (Offset: signed 24 bit; ARef bytes 1-3,
+/// Pointer 3-5 = the area / DB part must be equal, else no order relation holds); Any has EQ / NE only [T].
+fn rawCmp(comptime op: Op, comptime tc: u8, comptime cls: u8, c: *Ctx, o: []const Ref) Fault!void {
+    const n: usize = switch (tc) {
+        18 => 3,
+        19 => 4,
+        20 => 6,
+        else => 10,
+    };
+    const ord: usize = switch (tc) {
+        18 => 0,
+        19 => 1,
+        20 => 3,
+        else => 10,
+    };
+    if (o.len < 2) return error.BadOperand;
+    const x = try rawBytes(c, o[0], n);
+    const y = try rawBytes(c, o[1], n);
+    const head_eq = std.mem.eql(u8, x[0..ord], y[0..ord]);
+    // Offset: a signed 24-bit value (DLL: 0x84ff00 < 0) [T]
+    const ordv = if (tc == 18) std.math.order(@as(i24, @bitCast(std.mem.readInt(u24, x[0..3], .big))), @as(i24, @bitCast(std.mem.readInt(u24, y[0..3], .big)))) else std.mem.order(u8, x[ord..n], y[ord..n]);
+    const h = switch (cls) {
+        1 => head_eq and ordv == .eq,
+        2 => !(head_eq and ordv == .eq),
+        3 => head_eq and ordv == .gt,
+        4 => head_eq and ordv == .lt,
+        5 => head_eq and ordv != .lt,
+        6 => head_eq and ordv != .gt,
+        else => false,
+    };
+    switch (op) {
+        .ld_cmp => c.rlo = h,
+        .a_cmp => c.rlo = c.rlo and h,
+        .o_cmp => c.rlo = c.rlo or h,
+        else => c.rlo = c.rlo != h,
+    }
+}
+fn rawBytes(c: *Ctx, r: Ref, n: usize) Fault![]u8 {
+    if (r.kind == .imm) return error.BadOperand;
+    const a = try areaSlice(c, r.area);
+    const off: usize = if (r.kind == .bit) r.off >> 3 else r.off;
+    if (off + n > a.len) return error.OutOfRange;
+    return a[off..][0..n];
+}
+
 fn cmpHolds(comptime cls: u8, a: anytype, b: anytype) bool {
     return switch (cls) {
         1 => a == b,
@@ -1220,6 +1318,7 @@ fn Gen(comptime op: Op, comptime tc: u8, comptime cls: u8, comptime vr: Var, com
             if (comptime op == .str_copy) return strCopy(c, o);
             if (comptime op == .cmp_str) return strCmp(c, o, comptime bname[0]);
             if (comptime tc == 0) return runNoType(c, o);
+            if (comptime isCmp(op) and tc >= 18 and tc <= 21) return rawCmp(op, tc, cls, c, o);
             if (comptime Ty(tc) == null) return error.Unimplemented;
             return runTyped(Ty(tc).?, c, o);
         }
@@ -1869,13 +1968,13 @@ pub fn writeDtl(d: []u8, ns: i128) void {
 }
 
 fn realNs() i128 {
-    return @import("host.zig").realNs();
+    return @import("os.zig").realNs();
 }
 pub fn nowMsPub() u32 {
     return nowMs();
 }
 fn nowMs() u32 {
-    return @truncate(@import("host.zig").nowNs() / 1_000_000);
+    return @truncate(@import("os.zig").monoNs() / 1_000_000);
 }
 fn field(r: Ref, off: u32, size: u8) Ref {
     var f = r;
@@ -2006,9 +2105,18 @@ fn structSize(c: *Ctx, id: u32) ?usize {
         const z = struct_elem_size[n & 0xffff];
         return if (z == 0) null else z;
     }
+    const l = structLayout(c, id) orelse return null;
+    return l.size;
+}
+/// layout of a UDT / struct id from the CPU's type objects.  A direct id (0x91.. UDT, 0x92.. struct) is the optimized layout; an id the
+/// DLL normalises (0x99..0x9F -> 0x91..0x97, 0x0201 -> 0x0200, ...) takes its "mapped" path, taken here as the same type in the
+/// classic (standard-access) layout [I: the mapped copy sub_10272440 is not decoded; standard DBs and classic instances use it].
+fn structLayout(c: *Ctx, id: u32) ?mem_mod.TypeLayout {
     const h = c.mem.call_host orelse return null;
-    const f = h.type_size orelse return null;
-    return f(h.ctx, id);
+    const n = structMapNorm(id);
+    if (h.type_layout) |f| return f(h.ctx, n, n != id);
+    if (n == id) if (h.type_size) |f| if (f(h.ctx, id)) |z| return .{ .size = z, .leaves = &.{} };
+    return null;
 }
 fn structBytes(c: *Ctx, r: Ref, n: usize) Fault![]u8 {
     if (r.kind == .imm) return error.BadOperand;
@@ -2039,14 +2147,20 @@ fn moveStruct(c: *Ctx, o: []const Ref) Fault!void {
 }
 
 /// RESET_STRUCT [map id] dest (template 744): the DLL resets to the type's start values from its type object; with an elementary id
-/// (no type object) it changes nothing [T].  UDT ids with a host-known size are zero-filled here [I: start values not modelled].
+/// (no type object) it changes nothing [T].  UDT ids: start values from the DB's initial value when the struct lies in a DB, else 0 [I].
 fn resetStruct(c: *Ctx, o: []const Ref) Fault!void {
     if (o.len < 2) return error.BadOperand;
     const id = try getInt(u32, c, o[0]);
     if (id >> 16 == 0x0200) return;
     const n = structSize(c, id) orelse return;
     if (c.mem.isRo(o[1].area)) return error.BadOperand;
-    @memset(try structBytes(c, o[1], n), 0);
+    const d = try structBytes(c, o[1], n);
+    // start values: in a DB, the DB's initial value at the same place (the type's start values as the DB was built) [I]; elsewhere 0
+    if (c.mem.call_host) |h| if (h.start_values) |f| if (f(h.ctx, d)) |init| {
+        @memcpy(d, init);
+        return;
+    };
+    @memset(d, 0);
 }
 /// {LD,A,O,X}_CMP_STRUCT [map id] a b [logic * 2 + NE] (template 741, shared by the four ops: the 4th blob operand selects the logic
 /// op and EQ / NE).  Bytewise equality over the type's size.  [T] for the elementary ids except 0x0a, 0x13, 0x3e, 0x41, 0x43, where
@@ -2056,7 +2170,7 @@ fn cmpStruct(c: *Ctx, o: []const Ref) Fault!void {
     const id = try getInt(u32, c, o[0]);
     const t = id & 0xffff;
     const elem = id >> 16 == 0x0200;
-    const host_n: ?usize = if (elem) null else structSize(c, id);
+    const host_n: ?usize = if (elem) null else if (structLayout(c, id)) |l| l.size else null;
     // not compared: String / WString / 0x43 ids, and type ids the CPU does not know that do not normalise to an elementary id:
     // RLO := FALSE whatever the logic op [T, standalone DLL without type objects]
     if ((elem and (t == 0x13 or t == 0x3e or t == 0x43)) or (!elem and host_n == null and structMapNorm(id) >> 16 != 0x0200)) {
@@ -2064,7 +2178,24 @@ fn cmpStruct(c: *Ctx, o: []const Ref) Fault!void {
         return;
     }
     var eq = elem; // elementary id the DLL moves nothing for: equal; id normalising to an elementary one (mapped path): not equal [T]
-    if (if (elem) structSize(c, id) else host_n) |n| eq = std.mem.eql(u8, try structBytes(c, o[1], n), try structBytes(c, o[2], n)); // [I] for host-sized UDT ids
+    if (elem) {
+        if (structSize(c, id)) |n| eq = std.mem.eql(u8, try structBytes(c, o[1], n), try structBytes(c, o[2], n));
+    } else if (host_n) |n| {
+        // UDT / struct: member by member (padding and unused Bool bits do not count) [I: the DLL's compare of UDT ids is not decoded]
+        const x = try structBytes(c, o[1], n);
+        const y = try structBytes(c, o[2], n);
+        const lay = structLayout(c, id).?;
+        if (lay.leaves.len == 0) eq = std.mem.eql(u8, x, y) else {
+            eq = true;
+            for (lay.leaves) |lf| {
+                if (lf.size == 0) {
+                    if (lf.off >= n) continue;
+                    if ((x[lf.off] ^ y[lf.off]) >> lf.bit & 1 != 0) eq = false;
+                } else if (lf.off + lf.size <= n and !std.mem.eql(u8, x[lf.off..][0..lf.size], y[lf.off..][0..lf.size])) eq = false;
+                if (!eq) break;
+            }
+        }
+    }
     if (elem and (t == 0x0a or t == 0x41)) eq = false;
     const sel: u32 = @truncate(o[3].imm);
     const h = if (sel & 1 != 0) !eq else eq;
@@ -2085,7 +2216,10 @@ fn cmpStruct(c: *Ctx, o: []const Ref) Fault!void {
 // Areas: 0x81 I, 0x82 Q, 0x83 M, 0x86 L (frame), 0x84 DB n (the CPU's / z7's DB n).
 fn naddrArea(c: *Ctx, area: u16, db: u16) ?[]u8 {
     return switch (area) {
-        0x84 => c.mem.dbSlice(db),
+        0x84 => blk: { // DB n as the code sees it (the CPU's DB: optimized work memory or classic bytes), else z7 DB n
+            if (c.mem.call_host) |h| if (h.db_window) |f| if (f(h.ctx, db)) |w| break :blk w;
+            break :blk c.mem.dbSlice(db);
+        },
         0x81, 0x82, 0x83, 0x86 => c.mem.area(area),
         else => null,
     };
@@ -2166,7 +2300,348 @@ fn naddrOp(comptime k: enum { naddr, grant, grant_len, nil, offset, db, move, mo
     }.run;
 }
 
+// ---- NORMALIZE (NORM_X) / SCALE (SCALE_X), templates 780..789 / 838..847 by the integer / float type code 6..15
+// (USInt UInt UDInt ULInt SInt Int DInt LInt Real LReal).  Model fitted to the DLL under unicorn (tools/diff_math.py) [T]:
+//   NORMALIZE OUT := (VALUE - MIN) / (MAX - MIN); inputs at their own type, arithmetic in OUT's precision (LReal inputs: in LReal).
+//     MAX - MIN not > 0 or not finite, or VALUE NaN: OUT := VALUE's raw bits (zero-extended / low bytes).
+//   SCALE OUT := VALUE * (MAX - MIN) + MIN, rounded half to even; arithmetic in VALUE's precision (LReal for 64-bit / LReal OUT).
+//     MAX <= MIN, VALUE or result not finite, or out of OUT's range: OUT := VALUE's raw low bytes; 64-bit OUT positive overflow 0,
+//     LInt / ULInt OUT positive overflow below 2^69 / 2^70: 0 and RLO 0; DInt OUT from an LReal VALUE below 2^37: 0x80000000.
+const NumT = enum { usint, uint, udint, ulint, sint, int, dint, lint, real, lreal };
+fn numOf(tc: u8) NumT {
+    return @enumFromInt(tc - 6);
+}
+fn numSize(t: NumT) usize {
+    return switch (t) {
+        .usint, .sint => 1,
+        .uint, .int => 2,
+        .udint, .dint, .real => 4,
+        .ulint, .lint, .lreal => 8,
+    };
+}
+fn numRead(c: *Ctx, r: Ref, t: NumT) Fault!f64 {
+    return switch (t) {
+        .usint => @floatFromInt(try getInt(u8, c, r)),
+        .uint => @floatFromInt(try getInt(u16, c, r)),
+        .udint => @floatFromInt(try getInt(u32, c, r)),
+        .ulint => @floatFromInt(try getInt(u64, c, r)),
+        .sint => @floatFromInt(try getInt(i8, c, r)),
+        .int => @floatFromInt(try getInt(i16, c, r)),
+        .dint => @floatFromInt(try getInt(i32, c, r)),
+        .lint => @floatFromInt(try getInt(i64, c, r)),
+        .real => try getFraw(f32, c, r),
+        .lreal => try getFraw(f64, c, r),
+    };
+}
+fn numRaw(c: *Ctx, r: Ref, n: usize) Fault!u64 {
+    return switch (n) {
+        1 => try getInt(u8, c, r),
+        2 => try getInt(u16, c, r),
+        4 => try getInt(u32, c, r),
+        else => try getInt(u64, c, r),
+    };
+}
+fn numSetRaw(c: *Ctx, r: Ref, n: usize, v: u64) Fault!void {
+    return switch (n) {
+        1 => setInt(u8, c, r, @truncate(v)),
+        2 => setInt(u16, c, r, @truncate(v)),
+        4 => setInt(u32, c, r, @truncate(v)),
+        else => setInt(u64, c, r, v),
+    };
+}
+fn normalizeOp(comptime tc: u8) Handler {
+    return &struct {
+        fn run(c: *Ctx, o: []const Ref) Fault!void {
+            if (o.len < 4) return error.BadOperand;
+            const it = comptime numOf(tc);
+            const ow: usize = if (o[0].size == 8) 8 else 4;
+            const mn = try numRead(c, o[1], it);
+            const va = try numRead(c, o[2], it);
+            const mx = try numRead(c, o[3], it);
+            const f64calc = ow == 8 or it == .lreal;
+            const rng: f64 = if (f64calc) mx - mn else @as(f32, @floatCast(mx)) - @as(f32, @floatCast(mn));
+            if (!(rng > 0) or !std.math.isFinite(rng) or !std.math.isFinite(va)) {
+                const raw = try numRaw(c, o[2], numSize(it));
+                return numSetRaw(c, o[0], ow, raw);
+            }
+            const r: f64 = if (f64calc) (va - mn) / rng else @as(f32, @floatCast(va)) - @as(f32, @floatCast(mn));
+            const res: f64 = if (f64calc) r else @as(f32, @floatCast(r)) / @as(f32, @floatCast(rng));
+            if (ow == 4) try setInt(u32, c, o[0], @bitCast(@as(f32, @floatCast(res)))) else try setInt(u64, c, o[0], @bitCast(res));
+        }
+    }.run;
+}
+fn scaleOp(comptime tc: u8) Handler {
+    return &struct {
+        fn run(c: *Ctx, o: []const Ref) Fault!void {
+            if (o.len < 4) return error.BadOperand;
+            const it = comptime numOf(tc); // OUT / MIN / MAX type
+            const vw: usize = if (o[3].size == 8) 8 else 4; // VALUE: Real / LReal
+            const ow = numSize(it);
+            // the checks see the operands as stored, the arithmetic with denormals as zero [T]
+            const mx_raw = try numRead(c, o[2], it);
+            const mn_raw = try numRead(c, o[1], it);
+            const va_raw = try numRead(c, o[3], if (vw == 8) .lreal else .real);
+            const mn = if (it == .real) try getF(f32, c, o[1]) else if (it == .lreal) try getF(f64, c, o[1]) else mn_raw;
+            const mx = if (it == .real) try getF(f32, c, o[2]) else if (it == .lreal) try getF(f64, c, o[2]) else mx_raw;
+            const va = if (vw == 8) try getF(f64, c, o[3]) else try getF(f32, c, o[3]);
+            const f64calc = vw == 8 or ow == 8;
+            const r: f64 = if (f64calc) va * (mx - mn) + mn else @as(f32, @floatCast(va)) * (@as(f32, @floatCast(mx)) - @as(f32, @floatCast(mn))) + @as(f32, @floatCast(mn));
+            const raw = struct {
+                fn f(cc: *Ctx, oo: []const Ref, vww: usize, oww: usize) Fault!void {
+                    const v = try numRaw(cc, oo[3], vww);
+                    return numSetRaw(cc, oo[0], oww, v);
+                }
+            }.f;
+            if (!(mx_raw > mn_raw) or !std.math.isFinite(va_raw) or !std.math.isFinite(r)) return raw(c, o, vw, ow);
+            switch (it) {
+                .real => return setInt(u32, c, o[0], @bitCast(@as(f32, @floatCast(r)))),
+                .lreal => return setInt(u64, c, o[0], @bitCast(r)),
+                else => {},
+            }
+            const q = @round(r) - (if (@abs(r - @trunc(r)) == 0.5 and @mod(@round(r), 2) != 0) std.math.sign(r) else 0); // half to even
+            const lo: f64, const hi: f64 = switch (it) {
+                .usint => .{ 0, 255 },
+                .uint => .{ 0, 65535 },
+                .udint => .{ 0, 4294967295 },
+                .ulint => .{ 0, 18446744073709549568.0 }, // largest f64 below 2^64
+                .sint => .{ -128, 127 },
+                .int => .{ -32768, 32767 },
+                .dint => .{ -2147483648, 2147483647 },
+                else => .{ -9223372036854775808.0, 9223372036854774784.0 }, // largest f64 below 2^63
+            };
+            if (q < lo or q > hi) {
+                // positive overflow just past the range (measured, tools/diff_math.py + 2^k probes): LInt below 2^69 / ULInt below 2^70
+                // -> 0 and RLO := 0; DInt from an LReal VALUE below 2^37 -> 0x80000000 (x86 indefinite) [T; 2^37 interpolated]
+                if (q > hi and it == .lint and r < 0x1p69) {
+                    c.rlo = false;
+                    return numSetRaw(c, o[0], 8, 0);
+                }
+                if (q > hi and it == .ulint and r < 0x1p70) {
+                    c.rlo = false;
+                    return numSetRaw(c, o[0], 8, 0);
+                }
+                if (q > hi and it == .dint and vw == 8 and r < 0x1p37) return setInt(u32, c, o[0], 0x80000000);
+                // LReal VALUE: Int OUT accepts up to 65535 (written truncated, an unsigned range check) and UDInt OUT is converted through a
+                // 64-bit integer and truncated [T]
+                if (vw == 8 and it == .int and q > hi and q <= 65535) return numSetRaw(c, o[0], 2, @intFromFloat(q));
+                if (vw == 8 and it == .udint and r >= 0 and r < 0x1p63) return numSetRaw(c, o[0], 4, @bitCast(@as(i64, @intFromFloat(q))));
+                return raw(c, o, vw, ow);
+            }
+            const u: u64 = switch (it) {
+                .usint, .uint, .udint, .ulint => @intFromFloat(q),
+                else => @bitCast(@as(i64, @intFromFloat(q))),
+            };
+            return numSetRaw(c, o[0], ow, u);
+        }
+    }.run;
+}
+
+/// POW_I dest base exp (792: unsigned exponent, 793: signed; base / dest Real or LReal by the coding = the operand size):
+/// a correctly rounded pow (the CRT's), NaN ** 0 = NaN, overflow and 0 ** negative -> 0 with RLO := 0 [T: tools/diff_math.py POW_I]
+fn powI(comptime signed: bool) Handler {
+    return &struct {
+        fn run(c: *Ctx, o: []const Ref) Fault!void {
+            if (o.len < 3) return error.BadOperand;
+            const e: i128 = switch (o[2].size) {
+                1 => if (signed) try getInt(i8, c, o[2]) else try getInt(u8, c, o[2]),
+                2 => if (signed) try getInt(i16, c, o[2]) else try getInt(u16, c, o[2]),
+                4 => if (signed) try getInt(i32, c, o[2]) else try getInt(u32, c, o[2]),
+                else => if (signed) try getInt(i64, c, o[2]) else try getInt(u64, c, o[2]),
+            };
+            const w8 = o[0].size == 8;
+            if (!w8) { // Real: denormal base as zero, computed in LReal: LReal overflow -> 0 and RLO := 0, else rounded (+-inf possible) [T]
+                const bf = try getF(f32, c, o[1]);
+                if (std.math.isNan(bf)) return setF(f32, c, o[0], bf);
+                const e32: i128 = @intFromFloat(@as(f32, @floatFromInt(e))); // the exponent goes through Real: (-1) ** (2^32 - 1) = 1 [T]
+                const r64 = powDD(bf, e32);
+                if (std.math.isInf(r64) and !std.math.isInf(bf)) {
+                    c.rlo = false;
+                    return setF(f32, c, o[0], 0);
+                }
+                return setF(f32, c, o[0], @floatCast(r64));
+            }
+            const b = try getFraw(f64, c, o[1]);
+            var r: f64 = if (std.math.isNan(b)) b else powDD(b, e);
+            if (std.math.isInf(r) and !std.math.isInf(b)) { // LReal overflow (and 0 ** negative): 0, RLO := 0 [T]
+                c.rlo = false;
+                r = 0;
+            }
+            return setF(f64, c, o[0], r);
+        }
+    }.run;
+}
+/// base ** e for an integer e, correctly rounded in practice: exponentiation by squaring in double-double (the DLL's results match
+/// a correctly rounded pow, e.g. (-1e10) ** 15 = 0xdf138d352e5096af)
+fn powDD(base: f64, e: i128) f64 {
+    const DD = struct {
+        hi: f64,
+        lo: f64,
+        fn mul(x: @This(), y: @This()) @This() {
+            const p = x.hi * y.hi;
+            if (!std.math.isFinite(p)) return .{ .hi = p, .lo = 0 };
+            var err = @mulAdd(f64, x.hi, y.hi, -p);
+            err += x.hi * y.lo + x.lo * y.hi;
+            const s0 = p + err;
+            return .{ .hi = s0, .lo = err - (s0 - p) };
+        }
+    };
+    var n: u128 = @intCast(if (e < 0) -e else e);
+    var b = DD{ .hi = base, .lo = 0 };
+    var r = DD{ .hi = 1, .lo = 0 };
+    while (n != 0) : (n >>= 1) {
+        if (n & 1 != 0) r = r.mul(b);
+        if (n > 1) b = b.mul(b);
+    }
+    if (e >= 0) return r.hi + r.lo;
+    if (r.hi == 0) return std.math.inf(f64);
+    if (!std.math.isFinite(r.hi)) return 0;
+    const q = 1 / r.hi;
+    const resid = @mulAdd(f64, -q, r.hi, 1) - q * r.lo;
+    return q + resid * q;
+}
+fn powSq(comptime T: type, base: T, e: i128) T {
+    var n: u128 = @intCast(if (e < 0) -e else e);
+    var b = base;
+    var r: T = 1;
+    while (n != 0) : (n >>= 1) {
+        if (n & 1 != 0) r *= b;
+        b *= b;
+    }
+    return if (e < 0) 1 / r else r;
+}
+
+/// NADDR family, second set [T: DLL under unicorn, tools/diff_naddr.py]:
+///   NADDR_DIRECT ptr <memory operand>   address of the operand, not granted;  NADDR_AREA ptr area (DB number := 0)
+///   MOVE_OFFSET / MOVE_AREA / MOVE_DBNO / MOVE_DBLEN dst ptr;  MOVE_NADDR_4/5/6 db area offset size [0 [0]] <- ptr
+///   IS_DB_READONLY ptr (FALSE), IS_CLASSIC ptr (TRUE unless an optimized DB [I]), KEEP_GRANTED ptr (no effect seen)
+fn naddr2(comptime k: enum { direct, area, m_off, m_area, m_dbno, m_dblen, is_ro, is_classic, m4, m5, m6, keep }) Handler {
+    return &struct {
+        fn run(c: *Ctx, o: []const Ref) Fault!void {
+            switch (k) {
+                .direct => {
+                    if (o.len < 2) return error.BadOperand;
+                    const r = o[1];
+                    const boff: u32 = if (r.kind == .bit) r.off else r.off * 8;
+                    c.mem.pslots[try ptrIdx(o[0])] = .{ .area = r.area, .db = 0, .boff = boff };
+                },
+                .area => {
+                    const s = &c.mem.pslots[try ptrIdx(o[0])];
+                    s.area = @truncate(try immU(c, o[1]));
+                    s.db = 0; // the DLL clears the DB number [T]
+                    s.bound = false;
+                },
+                .keep => {},
+                .is_ro => c.rlo = false,
+                .is_classic => {
+                    const s = c.mem.pslots[try ptrIdx(o[0])];
+                    c.rlo = true;
+                    if (s.area == 0x84) if (c.mem.call_host) |h| if (h.db_window) |f| if (f(h.ctx, s.db)) |w| {
+                        if (c.mem.dbSlice(s.db)) |z| c.rlo = w.ptr == z.ptr;
+                    };
+                },
+                else => {
+                    const s = c.mem.pslots[try ptrIdx(o[o.len - 1])];
+                    const dblen: u32 = if (s.area == 0x84) (if (naddrArea(c, 0x84, s.db)) |w| @intCast(w.len) else 0) else 0;
+                    const size: u32 = if (s.bound) @intCast(s.data.len) else 0;
+                    switch (k) {
+                        .m_off => try setInt(u32, c, o[0], s.boff),
+                        .m_area => try setInt(u8, c, o[0], @truncate(s.area)),
+                        .m_dbno => try setInt(u16, c, o[0], s.db),
+                        .m_dblen => try setInt(u32, c, o[0], dblen),
+                        else => {
+                            if (o.len < 5) return error.BadOperand;
+                            try setInt(u16, c, o[0], s.db);
+                            try setInt(u8, c, o[1], @truncate(s.area));
+                            try setInt(u32, c, o[2], s.boff);
+                            try setInt(u32, c, o[3], size);
+                            if (k != .m4 and o.len >= 6) try setInt(u32, c, o[4], 0);
+                            if (k == .m6 and o.len >= 7) try setInt(u64, c, o[5], 0);
+                        },
+                    }
+                },
+            }
+        }
+    }.run;
+}
+
+/// STR_GET dest str idx / STR_SET str char idx / STR_CHAR dest str char (String 1028 / 1030 / 1014, WString +1) [T: DLL, 1-based index]:
+/// GET reads str[idx] for 1 <= idx <= len (else nothing); SET writes str[idx] for idx <= len, appends at idx = len + 1 (within max),
+/// else nothing; CHAR := position of the first occurrence of char, 0 when absent.
+fn strChar(comptime k: enum { get, set, find }, comptime W: usize) Handler {
+    return &struct {
+        fn run(c: *Ctx, o: []const Ref) Fault!void {
+            if (o.len < 3) return error.BadOperand;
+            const sref = if (k == .set) o[0] else o[1];
+            const g = (try gstrView(c, sref, W)) orelse return;
+            switch (k) {
+                .get => {
+                    const i = try strInt(c, o[2]);
+                    if (i < 1 or i > g.len) return;
+                    const ch = g.char(W, @intCast(i - 1));
+                    if (W == 1) try setInt(u8, c, o[0], @truncate(ch)) else try setInt(u16, c, o[0], ch);
+                },
+                .set => {
+                    if (c.mem.isRo(sref.area)) return error.BadOperand;
+                    const i = try strInt(c, o[2]);
+                    const ch: u16 = if (W == 1) try getInt(u8, c, o[1]) else try getInt(u16, c, o[1]);
+                    if (i < 1 or i > g.len + 1 or i > g.mx) return;
+                    const at: usize = @intCast(i - 1);
+                    if (W == 1) g.at[2 + at] = @truncate(ch) else std.mem.writeInt(u16, g.at[4 + 2 * at ..][0..2], ch, .big);
+                    if (at == g.len) {
+                        if (W == 1) g.at[1] = @intCast(g.len + 1) else std.mem.writeInt(u16, g.at[2..4], @intCast(g.len + 1), .big);
+                    }
+                },
+                .find => {
+                    const ch: u16 = if (W == 1) try getInt(u8, c, o[2]) else try getInt(u16, c, o[2]);
+                    var pos: i64 = 0;
+                    for (0..g.len) |i| if (g.char(W, i) == ch) {
+                        pos = @intCast(i + 1);
+                        break;
+                    };
+                    return switch (o[0].size) {
+                        1 => setInt(u8, c, o[0], @intCast(pos)),
+                        4 => setInt(i32, c, o[0], @intCast(pos)),
+                        8 => setInt(i64, c, o[0], pos),
+                        else => setInt(i16, c, o[0], @intCast(pos)),
+                    };
+                },
+            }
+        }
+    }.run;
+}
+
 pub fn handlerFor(id: usize) Handler {
+    switch (id) {
+        36 => return naddr2(.direct),
+        1028 => return strChar(.get, 1),
+        1029 => return strChar(.get, 2),
+        1030 => return strChar(.set, 1),
+        1031 => return strChar(.set, 2),
+        1014 => return strChar(.find, 1),
+        1015 => return strChar(.find, 2),
+        47 => return naddr2(.area),
+        57 => return naddr2(.m_off),
+        58 => return naddr2(.m_area),
+        59 => return naddr2(.m_dbno),
+        60 => return naddr2(.m_dblen),
+        63 => return naddr2(.is_ro),
+        66 => return naddr2(.is_classic),
+        1037 => return naddr2(.m4),
+        1038 => return naddr2(.m5),
+        1039 => return naddr2(.m6),
+        1140 => return naddr2(.keep),
+        else => {},
+    }
+    if (id == 792) return powI(false);
+    if (id == 793) return powI(true);
+    if (id >= 780 and id <= 789) return switch (id - 780) {
+        inline 0...9 => |k| normalizeOp(6 + k),
+        else => unreachable,
+    };
+    if (id >= 838 and id <= 847) return switch (id - 838) {
+        inline 0...9 => |k| scaleOp(6 + k),
+        else => unreachable,
+    };
     switch (id) {
         740 => return &moveStruct,
         38 => return naddrOp(.naddr),
@@ -2217,6 +2692,15 @@ pub fn handlerFor(id: usize) Handler {
         1008 => return strFn(.delete),
         1010 => return strFn(.replace),
         1012 => return strFn(.find),
+        997 => return strFnW(.len, 2),
+        999 => return strFnW(.left, 2),
+        1001 => return strFnW(.right, 2),
+        1003 => return strFnW(.mid, 2),
+        1005 => return strFnW(.concat, 2),
+        1007 => return strFnW(.insert, 2),
+        1009 => return strFnW(.delete, 2),
+        1011 => return strFnW(.replace, 2),
+        1013 => return strFnW(.find, 2),
         else => {},
     }
     if (id == 102 or id == 104) return sysCall(false);
@@ -2351,10 +2835,11 @@ pub fn run(p: Program, c: *Ctx, max_steps: u64) Result {
                     pc = blob[1];
                     continue;
                 }
-                const lead: usize = if (cls == 0x12) 1 else 0;
-                const n = parseBlob(blob, lead, &refs);
-                c.xdesc = blob[lead + 2];
-                c.eno = blob[lead + 1] & 0x80000000 != 0;
+                const lead: usize = (if (cls == 0x12) @as(usize, 1) else 0);
+                const n = parseRecord(blob, lead, id, &refs);
+                const hl = lead + staticLead(id);
+                c.xdesc = blob[hl + 2];
+                c.eno = blob[hl + 1] & 0x80000000 != 0;
                 if (cls == 0x05) {
                     // S_BOOL / R_BOOL style conditional call: handler decides
                 }

@@ -19,6 +19,7 @@ export fn mc7vm_load(kind: u32, code: [*]const u8, code_len: usize, consts: [*]c
     const k: backend.Kind = switch (kind) {
         0 => .threaded,
         1 => .predecoded,
+        3 => .x64_win64,
         else => .x64,
     };
     const m = a.create(backend.Module) catch return null;
@@ -109,6 +110,7 @@ export fn mc7vm_prog_load(kind: u32, json: [*]const u8, len: usize) ?*prog.Progr
     const k: backend.Kind = switch (kind) {
         0 => .threaded,
         1 => .predecoded,
+        3 => .x64_win64,
         else => .x64,
     };
     const p = a.create(prog.Program) catch return null;
@@ -164,6 +166,7 @@ export fn mc7cpu_open(root: [*:0]const u8, flat: [*]u8, flat_len: usize, kind: u
     h.cpu = cpu_mod.Cpu.init(a, switch (kind) {
         0 => .threaded,
         1 => .predecoded,
+        3 => .x64_win64,
         else => .x64,
     });
     h.flash = .{ .a = a, .io = h.threaded.io(), .root = h.root };
