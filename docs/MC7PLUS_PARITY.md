@@ -30,10 +30,10 @@ How it was measured:
 | | count |
 |---|---|
 | DLL operators / template ids | 333 / 1 411 |
-| template ids mc7cpu implements | **1 093 (77.5 %)** (1 041 before the system-call / string / status-bit round, 1 071 after it) |
-| operators fully implemented | 183 (several operators share one template, e.g. the 4 CMP_STRUCT ops) |
-| operators partly implemented | 23 |
-| operators with no implemented template | 114 (6 more are handled by the record walker: JMP, JMP_IN / JMP_OUT, RET, RET_RLO, ADDOFF) |
+| template ids mc7cpu implements | **1 248 (88.4 %)** (1 041 -> 1 071 -> 1 093 -> 1 230 -> 1 248) |
+| operators fully implemented | 200 (several operators share one template, e.g. the 4 CMP_STRUCT ops) |
+| operators partly implemented | 9 |
+| operators with no implemented template | 111 (6 more are handled by the record walker: JMP, JMP_IN / JMP_OUT, RET, RET_RLO, ADDOFF) |
 | operators the DLL itself has no template for (special classes) | 13; the IEC timers among them now run natively |
 
 Partly implemented:
@@ -70,6 +70,101 @@ Partly implemented:
   skips them for this set (this raises the corpus "disagree" count by 42, all NADDR shapes).
   Not done: NADDR_AREA (the DLL ignored a change from DB to L; not understood), NADDR_INDEX / _INSTANCE* / _AREF / 32 / 48 / ANY /
   NENA / FROM_TSL, MOVE_NADDR_4..6 / _TO_TSL, KEEP_GRANTED, the AREF / MREF / BOUNDS family and the Variant ops on top.
+
+### Round 2026-12-20 (b): UDTs, Windows, coverage 1 093 -> 1 230
+* **UDT / struct type layouts** from the CPU's type objects (`Cpu.typeInfo`, the PLCSIM member tables): optimized size, classic
+  size and the leaf members. [P] "User_data_type_1" = 12 / 10 bytes, exactly the sizes PLCSIM stores in its Array-of-UDT entries.
+  MOVE_STRUCT / *_CMP_STRUCT / RESET_STRUCT now work on UDT ids (0x91.. UDT, 0x92.. struct): copy over the type size, compare
+  member by member (padding and unused Bool bits do not count). An id the DLL "maps" (0x99.. -> 0x91.., 0x0201.. -> 0x0200..) uses
+  the classic layout [I: the mapped copy sub_10272440 is not decoded].
+* **Pointers into DB structs**: NADDR with area 0x84 resolves DB n through the CPU (`CallHost.db_window`): an optimized DB gives its
+  work memory, a standard DB its classic bytes. [T] `tests/cpu_test.zig`: NADDR_GRANT into PLCSIM Project4 DB3 (Static_2[1,1] ->
+  Static_1[0]), MOVE_STRUCT DW#16#91000001 and LD_CMP_STRUCT through the pointers; the z7 view shows the copied UDT; threaded, x64
+  and x64 Win64 backends.
+* **DLL-exact blobs** for the struct ops and the NADDR base set: `tests/data/struct_corpus.jsonl` (213 programs compiled by the DLL,
+  `tools/gen_struct_corpus.py`) -> 0 stream / 0 blob mismatches. Found on the way: MOVE_STRUCT / RESET_STRUCT mark their struct
+  operands with descriptor bit 0 and MOVE_STRUCT carries a 4th operand (0xff); NADDR_GRANT / NADDR_GRANT_LEN / MOVE_NADDR_GRANT keep
+  the length as a leading blob word in front of the statement address (mode-3 static operand), with {WRITE} = 0x40000000.
+* **Raw compares** (100 templates): {LD,A,O,X}_CMP and JMP_CMP on Offset (selector 18, decoded type 38/80), ARef (19), Pointer (20),
+  Any (21, EQ / NE). [T] `tools/diff_cmpraw.py`: 6 400 cases, 0 mismatches. Offset orders as signed 24 bit; ARef bytes 1-3 and
+  Pointer bytes 3-5 are ordered, the leading bytes must be equal for any order relation.
+* **WString** for the 9 STR_* functions. [T] `W=2 tools/diff_str_fn.py`: 10 forms x 300 cases, 0 mismatches (zymatik's IR gained
+  `OperandType.WString = 62`). Not modelled: on the DLL, WString REPLACE also writes chars past the destination's max, and
+  overlapping string operands give an empty result.
+* **NORMALIZE / SCALE / POW_I** (28 templates). [T] `tools/diff_math.py` (one op per run): NORMALIZE 0 mismatches; SCALE 12 of
+  3 200 (f32 rounding of huge DInt / LInt operands); POW_I 10 of 1 920 (the DLL's CRT pow is not correctly rounded in a few cases,
+  ours is). The fitted rules (raw VALUE bits on MAX <= MIN / non-finite / out of range, 2^69 / 2^70 / 2^37 overflow windows, the
+  Real exponent of POW_I going through Real) are in the vm.zig comments.
+* **Windows**: `zig build -Dtarget=x86_64-windows` builds mc7run / mc7cpu / mc7plc / mc7vm.dll (`src/os.zig`: clocks, sleep,
+  shared file mapping, VirtualAlloc'd JIT memory). The x64 JIT emits the Microsoft x64 convention there (rcx / rdx, 32-byte shadow
+  space); backend kind `x64_win64` builds and runs that code path on Linux (Win64 trampolines), and the call / CPU / UDT tests run on
+  it. Not run on a Windows machine yet.
+
+### Round 2026-12-20 (d): zymatik gaps, bit operands behind pointers
+Gap survey (`tools/gap_survey.py`, `docs/GAP_SURVEY.txt`): **57 of 86 blocks run** (was 48), **no zymatik compile errors left**
+(was 27). The rest: 14 need their TIA project (global DBs, DATA_BLOCK / OB files; `zymatik.project.TiaProject` compiles them for
+the Python VM, there is no project -> mc7vm wire path yet), 7 are test fragments without an interface, 7 call other blocks (run them
+linked), 1 refused (string conversions: the DLL has no CONVERT for String; TIA calls system functions for them).
+Runtime checks: `tools/zym_semantics.py`, 7 programs x 2 backends, all right.
+
+zymatik fixes (copies in `patches/zymatik/`, diff `patches/zymatik-gaps-round.patch`); the zymatik test scripts pass / fail exactly
+as before:
+* **IEC counters in an FB were 2 bytes** and overlapped the next members; now 3 x the value width (flags byte, PV, CV as vm.zig
+  keeps them), with `c.Q / QU / QD / CV / PV / CU / ...` readable. **R_TRIG / F_TRIG instances were 2 bytes too** (their inlined body
+  writes bytes 4..6). New library FBs **RS / SR** (inlined like R_TRIG). `inst(...)` of a local library / user FB instance now
+  lowers to the FB call (it stayed a bare CALL), and `inst.member` of a nested FB instance resolves.
+* **Literal moves were typed by the literal**: `w := 16#1238` on a WORD was `MOVE :DWord` and overwrote the next 2 bytes (the DLL
+  writes 4 bytes too, [T]); now typed by the destination.
+* **Integer results are converted to the destination width**: `b[i] := i * 100` into DINT elements, `FOR i := -2` (NEG :DInt into
+  an Int), Int temps stored into DInt members.
+* **FOR bounds / step temps** take the loop variable's width (an Int bound in a 32-bit slot never ended b06_array2d's loop).
+* **Arrays**: `ARRAY[-2..2]` declarations were cut to `ARRAY[`; arrays of UDTs were laid out as 2 bytes; local `arr[i].x` was
+  parsed as `arr.x[i]`; `arr[i] := a` copied 2 bytes; `arr[i].y` read the `.x` offset; 2-D arrays always hit element [0, 0];
+  1-D arrays not starting at 0 were indexed from 0. All fixed (OFFSET_FOR_INDEX_INIT_2 gets the declared bounds).
+* **Slices on locals**: `w.%X3`, `w.%B1`, `d.%W1`, also as targets (`w.%X0 := TRUE` stores the bit, not a BBOOL byte).
+* **NORM_X / SCALE_X** with the DLL's operand order and type selectors; **CASE** compares as DInt; **Time compares** as DInt;
+  **CONVERT** from / to BYTE / WORD / DWORD uses USInt / UInt / UDInt (the DLL has no bit-string CONVERT; same-width becomes MOVE).
+
+mc7vm fixes, [T] against the DLL (`tools/diff_naddr.py`, 30 programs, 0 mismatches):
+* bit operands behind a pointer (`LD_BOOL / A_BOOL / O_BOOL / XN_BOOL / ST [@PL.0 + bit]`) compile and run; mc7vm refused them;
+* a pointer set by NADDR without a grant reads and writes its address like the DLL (it read nothing).
+
+Porting estimate for the families asked about (DLL probes in a plain FC):
+* **F_* (fail-safe, 29 templates)**: the DLL refuses every F op tried in a normal block (status 5 / 6 / 7): they need an F-block
+  header and the F runtime context. Large effort; no zymatik emitter.
+* **Variant (CHECK_TYPE*, SET_TYPE*, MOVE_TYPE*, GET_TYPE_INDEX, bounds ops, ~20)**: SET_TYPE / CHECK_TYPE / MOVE_BOUND compile in
+  an FC; CHECK_TYPE gives RLO 1 when the pointer's type differs from the id (observed for elementary ids), 0 for equal and for the
+  UDT id tried. MOVE_TYPE / GET_TYPE_INDEX are refused without more header context. Medium effort, mostly type-id decoding; no
+  zymatik emitter yet, so no program runs better until zymatik emits VARIANT code.
+* **NADDR rest (INDEX / INSTANCE* / AREF / 32 / 48 / FROM_TSL ...)**: need callee and instance tables (call context); medium.
+
+### Round 2026-12-20 (c): addressing set 2, STR_GET / SET / CHAR, UDT reset, gap survey
+* **NADDR family, set 2** [T `tools/diff_naddr.py`, 25 programs, 0 mismatches]: NADDR_DIRECT (address of an operand, not granted),
+  NADDR_AREA (sets the area, DB number := 0), MOVE_OFFSET / MOVE_AREA / MOVE_DBNO / MOVE_DBLEN, MOVE_NADDR_4 / 5 / 6, IS_DB_READONLY,
+  IS_CLASSIC, KEEP_GRANTED (no visible effect).
+* **STR_GET / STR_SET / STR_CHAR**, String and WString [T `tools/diff_strchar.py`, 900 cases, 0 mismatches]: 1-based index; SET at
+  len + 1 appends (within max); CHAR returns the first position or 0.
+* **RESET_STRUCT of a UDT** now restores start values: when the struct lies in a DB, the DB's initial value (ValueInitial) at the same
+  place [I: the type's own start values are what TIA built the DB from]; elsewhere 0. [T] cpu_test: Static_1[0] back to int 69.
+* **Not done, on purpose**: MUX / MUX_2 / XCHG / FIND. The V16 compiler lowers MUX to compares (Mux.cs) and has no emitter for XCHG
+  or FIND; the DLL refused every operand shape tried for them, so their forms are unknown.
+* **AX libraries**: the SIMATIC AX system libraries are encrypted compiled bodies, and the bundled stc is a license-bypassed build;
+  neither is used. `examples/gap_survey/ax_style.st` re-states their functions in ST (math, conversion, counters, timers, edge
+  detection, bit access, bistable) next to strings, structs, arrays, CASE, system calls and calls.
+* **Gap survey** (`tools/gap_survey.py`, output in `docs/GAP_SURVEY.txt` / `docs/gap_survey.json`): 86 blocks from our ST test
+  programs, zymatik's ST / SCL corpora and examples, and the LAD / FBD (SimaticML) test files. **48 run, 7 run only linked** (they call
+  other blocks: CALL needs the callee, use st2oms + mc7cpu), 1 fault on a zero frame (b06, step limit), **3 refused by the VM and the
+  DLL alike** (zymatik emits forms the DLL has no template for: CONVERT between bit strings and integers, CONVERT to / from String
+  into a 4-byte slot, LD_CMP :Time), **27 stop in zymatik** (DATA_BLOCK sources, member access of IEC counter / edge / bistable
+  instances and of arrays of structs, bit access `w.%X3`, global DB symbols in LAD, NORM_X / SCALE_X typing). Fixed on the way:
+  CASE compared on DWord (`LD_CMP =GE :DWord`, refused by the DLL) -> DInt.
+* **Templates left to port**: 163 in 105 operators: FIND 8, XCHG 6, MOVE_STACK 6, MUX / MUX_2 8, MOVE_MEM 4, LOOP_NE / LOOP_GT 8,
+  STR_COPY String <-> WString 3, INC_REF 3, the 2 unsupported selectors of MOVE* / FILL* (14), the INDEX / DYNAMIC / AT struct
+  variants (11), the remaining NADDR (NADDR_INDEX / AREF / 32 / 48 / NENA / GRANT_IF / INSTANCE* / FROM_TSL / GRANT_BLOCK*, MOVE_MREF /
+  MOVE_AREF / MOVE_GRANT_LEN / MOVE_NADDR_TO_TSL, REGRANT_INSTANCE, MREF, ADDOFF_TYPED), Variant (CHECK_TYPE*, SET_TYPE*, MOVE_TYPE*,
+  GET_TYPE_INDEX, SET_BOUNDS / SET_TYPE_BOUNDS*, MOVE_BOUND(S), REMAINING_ELEMENTS*, CHECK / MOVE_SIGNATURE), errors (THROW*,
+  GET_ERROR, INTERLOCK, SUPERVISION), GATHER / SCATTER, CONVERT_TIME, RUNTIME, PERFORMANCE_COUNTER / _FREQUENCY, PT, JL, and the
+  F_* fail-safe family (29). (JMP / JMP_IN / JMP_OUT / RET / RET_RLO / ADDOFF are run by the record walker, not by template.)
 
 Missing, by family (153 operators the VM never mentions):
 | family | operators | effect on real programs |

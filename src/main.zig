@@ -8,7 +8,8 @@ const mc7 = @import("mc7vm");
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const a = init.gpa;
-    var args = std.process.Args.Iterator.init(init.minimal.args);
+    var args = try std.process.Args.Iterator.initAllocator(init.minimal.args, a);
+    defer args.deinit();
     _ = args.next();
     var kind: mc7.backend.Kind = .x64;
     var const_path: ?[]const u8 = null;
@@ -80,21 +81,30 @@ pub fn main(init: std.process.Init) !void {
     var ctx = mc7.vm.Ctx{ .mem = &memory, .rlo = rlo };
     const r = module.run(&ctx, 10_000_000);
     std.debug.print("backend={s} rlo={d} fault={any} steps={d}\n", .{ @tagName(module.kind), @intFromBool(r.rlo), r.fault, r.steps });
+    if (r.fault) |fe| if (fe == error.Unimplemented) std.debug.print("unimplemented template {d} {s}\n", .{ mc7.vm.last_unimpl, templateName(mc7.vm.last_unimpl) });
     std.debug.print("local[0..{d}] = {x}\n", .{ dump_n, local[0..@min(dump_n, local.len)] });
     std.debug.print("pb4[0..{d}] = {x}\n", .{ dump_n, pb4[0..@min(dump_n, pb4.len)] });
     if (repeat > 0) {
-        const lx = std.os.linux;
-        var t0: lx.timespec = undefined;
-        var t1: lx.timespec = undefined;
-        _ = lx.clock_gettime(.MONOTONIC, &t0);
+        const t0 = mc7.os.monoNs();
         var tot: u64 = 0;
         for (0..repeat) |_| {
             var cx = mc7.vm.Ctx{ .mem = &memory, .rlo = rlo };
             tot += module.run(&cx, 10_000_000).steps;
         }
-        _ = lx.clock_gettime(.MONOTONIC, &t1);
-        const ns: u64 = @intCast((t1.sec - t0.sec) * 1_000_000_000 + (t1.nsec - t0.nsec));
+        const ns: u64 = mc7.os.monoNs() - t0;
         std.debug.print("bench {s}: {d} runs, {d} steps, {d} ns/step\n", .{ @tagName(module.kind), repeat, tot, ns / @max(tot, 1) });
     }
     if (z7_path) |p| try cwd.writeFile(io, .{ .sub_path = p, .data = flat });
+}
+
+fn templateName(id: usize) []const u8 {
+    for (mc7.tmpl.rows) |row| {
+        if (row.imm == @as(i32, @intCast(id))) return row.name;
+        for (row.sel) |sl| {
+            if (sl.id == id) return row.name;
+            for (sl.sub) |kv| if (kv[1] == id) return row.name;
+        }
+        for (row.sel3) |tr| if (tr[2] == id) return row.name;
+    }
+    return "?";
 }

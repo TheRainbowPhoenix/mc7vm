@@ -82,5 +82,5 @@ fn runKind(kind: mc7.backend.Kind) !void {
 }
 
 test "block calls (CALL_INDEX / @SC / @PC / CALL_EXECUTE) run: all backends" {
-    inline for (.{ mc7.backend.Kind.threaded, .predecoded, .x64 }) |k| try runKind(k);
+    inline for (.{ mc7.backend.Kind.threaded, .predecoded, .x64, .x64_win64 }) |k| try runKind(k);
 }

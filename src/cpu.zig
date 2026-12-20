@@ -212,6 +212,11 @@ pub const Error = error{ OutOfMemory, BadObject, BadCalleeList, NoProgram, BadIm
 /// alarm numbers per instance at compile time; the vPLC host maps keys to alarm ids].  `state` true = coming.  SD_1..SD_10 not carried.
 pub const AlarmEvent = struct { key: u32, state: bool, ms: u32 };
 
+/// Layout of a struct / UDT type (type RID 0x91.. UDT, 0x92.. anonymous struct) in both layouts [P: PLCSIM type descriptions]:
+/// optimized (offset / bit; size rounded to the widest member, max 8 - "User_data_type_1" = 12 as the stored Array-of-UDT element
+/// size) and classic (t_com; size rounded to a word - 10, also stored).
+pub const TypeInfo = struct { size: u32, csize: u32, leaves: []mem.Leaf, cleaves: []mem.Leaf };
+
 pub const Cpu = struct {
     a: std.mem.Allocator,
     backend_kind: backend.Kind,
@@ -232,6 +237,8 @@ pub const Cpu = struct {
     frame_bytes: usize = 0x4000,
     max_depth: u32 = 16,
     stat: ScanStat = .{},
+    /// struct / UDT type layouts by type RID, computed on first use from the type descriptions (type_src)
+    types: std.AutoHashMapUnmanaged(u32, ?TypeInfo) = .empty,
     /// Program_Alarm (SFB 108) state changes since the host last drained them (cpu_main publishes them to the control block's event ring)
     alarm_events: std.ArrayList(AlarmEvent) = .empty,
 
@@ -244,6 +251,8 @@ pub const Cpu = struct {
         for (c.type_src.items) |t| c.a.free(t);
         c.blocks.deinit(c.a);
         c.alarm_events.deinit(c.a);
+        c.clearTypes();
+        c.types.deinit(c.a);
         c.dbs.deinit(c.a);
         c.type_src.deinit(c.a);
         for (&c.table) |*t| t.deinit(c.a);
@@ -279,6 +288,43 @@ pub const Cpu = struct {
         const i = c.table[@intFromEnum(k)].get(n) orelse return null;
         return c.blocks.items[i];
     }
+    fn clearTypes(c: *Cpu) void {
+        var ti = c.types.valueIterator();
+        while (ti.next()) |v| if (v.*) |t| {
+            c.a.free(t.leaves);
+            c.a.free(t.cleaves);
+        };
+        c.types.clearRetainingCapacity();
+    }
+    /// struct / UDT layout of type RID `rid` (null: no type description loaded)
+    pub fn typeInfo(c: *Cpu, rid: u32) ?TypeInfo {
+        if (c.types.get(rid)) |v| return v;
+        const v = c.computeType(rid) catch null;
+        c.types.put(c.a, rid, v) catch {};
+        return v;
+    }
+    fn computeType(c: *Cpu, rid: u32) !?TypeInfo {
+        const ms = (try parseMembers(c.a, c.type_src.items, rid)) orelse return null;
+        defer c.a.free(ms);
+        if (ms.len == 0) return null;
+        const lv = try c.a.alloc(mem.Leaf, ms.len);
+        errdefer c.a.free(lv);
+        const cl = try c.a.alloc(mem.Leaf, ms.len);
+        errdefer c.a.free(cl);
+        var end: u32 = 0;
+        var cend: u32 = 0;
+        var al: u32 = 1;
+        for (ms, 0..) |m, i| {
+            const sz = typeSize(m) orelse 1;
+            lv[i] = .{ .off = m.offset, .bit = m.bit, .size = sz };
+            cl[i] = .{ .off = m.t_com, .bit = m.t_com_bit, .size = sz };
+            end = @max(end, m.offset + @max(sz, 1));
+            cend = @max(cend, m.t_com + @max(sz, 1));
+            if (m.dtype != 0x13) al = @max(al, @min(sz, 8)) else al = @max(al, 1);
+        }
+        return .{ .size = std.mem.alignForward(u32, end, al), .csize = std.mem.alignForward(u32, cend, 2), .leaves = lv, .cleaves = cl };
+    }
+
     pub fn findDb(c: *Cpu, n: u16) ?*Db {
         const i = c.table[@intFromEnum(Kind.db)].get(n) orelse return null;
         return c.dbs.items[i];
@@ -290,6 +336,7 @@ pub const Cpu = struct {
     pub fn install(c: *Cpu, payload: []const u8) Error!void {
         const keep = try c.a.dupe(u8, payload);
         c.type_src.append(c.a, keep) catch return error.OutOfMemory;
+        c.clearTypes();
         const objs = oms.decodeAll(c.a, keep) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.BadObject,
@@ -519,6 +566,22 @@ pub const Cpu = struct {
         c.diag.append(c.a, .{ .code = code, .kind = k, .number = n }) catch {};
     }
 
+    /// Run an extra code module with this CPU's DBs, process image and type objects (tests and tools): a frame of `frame_bytes`.
+    pub fn runModule(c: *Cpu, flat: []u8, module: *backend.Module) vm.Result {
+        const frame = c.a.alloc(u8, c.frame_bytes) catch return .{ .rlo = false, .fault = error.OutOfRange, .steps = 0 };
+        defer c.a.free(frame);
+        @memset(frame, 0);
+        var m = mem.Memory.fromZ7(flat, frame);
+        m.input = c.pii[0..];
+        m.output = c.piq[0..];
+        var blk = Block{ .kind = .fc, .number = 0, .rid = 0, .name = &.{}, .code = &.{}, .consts = &.{}, .callees = &.{} };
+        var f = Frame{ .cpu = c, .block = &blk, .flat = flat };
+        f.host = .{ .ctx = &f, .resolve = Frame.resolve, .run = Frame.run, .grant = Frame.grant, .sys = Frame.sys, .type_size = Frame.typeSizeHook, .type_layout = Frame.typeLayoutHook, .db_window = Frame.dbWindowHook, .start_values = Frame.startValuesHook };
+        m.call_host = &f.host;
+        var ctx = vm.Ctx{ .mem = &m };
+        return module.run(&ctx, c.steps_per_block);
+    }
+
     fn runOb(c: *Cpu, flat: []u8, b: *Block) void {
         const module = if (b.module) |*m| m else {
             c.note(8206, b.kind, b.number); // DLL: sub_1022E6B0(.., 8206) "block not loadable"
@@ -532,7 +595,7 @@ pub const Cpu = struct {
         m.input = c.pii[0..];
         m.output = c.piq[0..];
         var f = Frame{ .cpu = c, .block = b, .flat = flat };
-        f.host = .{ .ctx = &f, .resolve = Frame.resolve, .run = Frame.run, .grant = Frame.grant, .sys = Frame.sys };
+        f.host = .{ .ctx = &f, .resolve = Frame.resolve, .run = Frame.run, .grant = Frame.grant, .sys = Frame.sys, .type_size = Frame.typeSizeHook, .type_layout = Frame.typeLayoutHook, .db_window = Frame.dbWindowHook, .start_values = Frame.startValuesHook };
         m.call_host = &f.host;
         var ctx = vm.Ctx{ .mem = &m };
         const r = module.run(&ctx, c.steps_per_block);
@@ -704,7 +767,7 @@ const Frame = struct {
         }
         m.call = .{};
         var child = Frame{ .cpu = f.cpu, .block = tb, .flat = f.flat, .depth = f.depth + 1 };
-        child.host = .{ .ctx = &child, .resolve = resolve, .run = run, .grant = grant, .sys = sys };
+        child.host = .{ .ctx = &child, .resolve = resolve, .run = run, .grant = grant, .sys = sys, .type_size = typeSizeHook, .type_layout = typeLayoutHook, .db_window = dbWindowHook, .start_values = startValuesHook };
         m.call_host = &child.host;
         var cc = vm.Ctx{ .mem = &m, .rlo = rlo };
         const r = module.run(&cc, f.cpu.steps_per_block);
@@ -716,6 +779,41 @@ const Frame = struct {
         caller.sg = m.sg;
         caller.f_ctx = m.f_ctx;
         return r.rlo;
+    }
+    fn typeSizeHook(ctx: ?*anyopaque, id: u32) ?usize {
+        const f: *Frame = @ptrCast(@alignCast(ctx.?));
+        const t = f.cpu.typeInfo(id) orelse return null;
+        return t.size;
+    }
+    fn typeLayoutHook(ctx: ?*anyopaque, id: u32, classic: bool) ?mem.TypeLayout {
+        const f: *Frame = @ptrCast(@alignCast(ctx.?));
+        const t = f.cpu.typeInfo(id) orelse return null;
+        return if (classic) .{ .size = t.csize, .leaves = t.cleaves } else .{ .size = t.size, .leaves = t.leaves };
+    }
+    /// the DB whose memory holds `dest`, and its initial value (ValueInitial) at the same offset
+    fn startValuesHook(ctx: ?*anyopaque, dest: []const u8) ?[]const u8 {
+        const f: *Frame = @ptrCast(@alignCast(ctx.?));
+        const p = @intFromPtr(dest.ptr);
+        for (f.cpu.dbs.items) |d| {
+            const parts = [_]struct { mem: []u8, init: []const u8 }{
+                .{ .mem = d.classic, .init = d.init_classic },
+                .{ .mem = d.volatile_, .init = d.init_volatile },
+                .{ .mem = d.retain, .init = d.init_retain },
+            };
+            for (parts) |pt| {
+                const b = @intFromPtr(pt.mem.ptr);
+                if (pt.mem.len == 0 or p < b or p + dest.len > b + pt.mem.len) continue;
+                const off = p - b;
+                if (off + dest.len > pt.init.len) return null;
+                return pt.init[off..][0..dest.len];
+            }
+        }
+        return null;
+    }
+    fn dbWindowHook(ctx: ?*anyopaque, n: u16) ?[]u8 {
+        const f: *Frame = @ptrCast(@alignCast(ctx.?));
+        const d = f.cpu.findDb(n) orelse return null;
+        return d.window();
     }
     /// System blocks implemented by the CPU (not the VM core): Program_Alarm SFB 108 [I: parameter subset SIG / Error / Status; instance
     /// byte 0 bit 0 keeps the last SIG].  Calls.py slot ABI: SIG = SlotBit.0, Error = SlotBit.1, Status = Slot16.0, instance @PC.4.

@@ -3,8 +3,9 @@
 **Toolchain: Zig 0.17.1 exactly** (pinned in `build.zig.zon` via `minimum_zig_version`; the code uses the 0.17 `std.Io`,
 unmanaged-container and `@Int` APIs and will not build on older compilers).
 
-    zig build            # mc7run CLI (zig-out/bin) + libmc7vm.so (C ABI)
+    zig build            # mc7run, mc7plc, mc7cpu + the mc7vm C ABI shared library
     zig build test       # decoder, compiler, interpreter, native backend vs DLL corpus
+    python tests/ci_smoke.py  # run installed binaries, including the native JIT
 
 ## What this is
 
@@ -68,6 +69,11 @@ they need the zymatik repo, unicorn and the DLL image).
   and the math family SQRT/SQR/LN/EXP/SIN/COS/TAN/ASIN/ACOS/ATAN/FRAC/POW_R/ROUND/CEIL/FLOOR/TRUNC (whole-program level).
   Transcendentals are computed in software `f128` and rounded once (`src/xmath.zig`): the host libm / Zig's musl-derived std
   differ from the DLL in the last ulp (found by the GPS test), this does not. No libc is linked.
+
+### Windows
+`zig build -Dtarget=x86_64-windows` produces mc7run.exe, mc7cpu.exe, mc7plc.exe and mc7vm.dll (python/mc7vm.py finds the DLL in
+zig-out/bin). Platform code is in `src/os.zig` and `src/host.zig`. The x64 JIT generates Microsoft x64 code on Windows (args in rcx / rdx, 32-byte shadow
+space); the same generator is exercised on Linux through backend kind `x64_win64` (capi kind 3). The Win64 code path is exercised on Linux, and the Linux/Windows CI smoke test checks that the native JIT actually runs on each host.
 
 ### Known gaps (honest list)
 

@@ -6,30 +6,19 @@
 const std = @import("std");
 const mc7 = @import("mc7vm");
 
-const c = struct {
-    extern "c" fn open(path: [*:0]const u8, flags: c_int, mode: c_uint) c_int;
-    extern "c" fn ftruncate(fd: c_int, len: i64) c_int;
-    extern "c" fn mmap(addr: ?*anyopaque, len: usize, prot: c_int, flags: c_int, fd: c_int, off: i64) ?*anyopaque;
-    extern "c" fn clock_gettime(clk: c_int, ts: *Ts) c_int;
-    extern "c" fn clock_nanosleep(clk: c_int, flags: c_int, req: *const Ts, rem: ?*Ts) c_int;
-    const Ts = extern struct { sec: i64, nsec: i64 };
-};
-
 fn nowNs() u64 {
-    var ts: c.Ts = undefined;
-    _ = c.clock_gettime(1, &ts); // CLOCK_MONOTONIC
-    return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
+    return mc7.os.monoNs();
 }
 
 fn sleepUntil(ns: u64) void {
-    const ts = c.Ts{ .sec = @intCast(ns / 1_000_000_000), .nsec = @intCast(ns % 1_000_000_000) };
-    _ = c.clock_nanosleep(1, 1, &ts, null); // TIMER_ABSTIME
+    mc7.os.sleepUntil(ns);
 }
 
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const a = init.gpa;
-    var args = std.process.Args.Iterator.init(init.minimal.args);
+    var args = try std.process.Args.Iterator.initAllocator(init.minimal.args, a);
+    defer args.deinit();
     _ = args.next();
     var pkg: ?[]const u8 = null;
     var shm: []const u8 = "s7_plc_shm";
@@ -65,16 +54,9 @@ pub fn main(init: std.process.Init) !void {
     defer prog.deinit();
 
     const total = mc7.mem.z7.db_start + max_dbs * mc7.mem.z7.db_size;
-    const shm_z = try a.alloc(u8, shm.len + 1);
-    defer a.free(shm_z);
-    @memcpy(shm_z[0..shm.len], shm);
-    shm_z[shm.len] = 0;
-    const fd = c.open(@ptrCast(shm_z.ptr), 2 | 0o100, 0o666); // O_RDWR|O_CREAT
-    if (fd < 0) return error.OpenFailed;
-    if (c.ftruncate(fd, @intCast(total)) != 0) return error.TruncFailed;
-    const p = c.mmap(null, total, 3, 1, fd, 0) orelse return error.MmapFailed; // PROT_READ|WRITE, MAP_SHARED
-    if (@intFromPtr(p) == std.math.maxInt(usize)) return error.MmapFailed;
-    const flat: []u8 = @as([*]u8, @ptrCast(p))[0..total];
+    const mapping = try mc7.os.Mapping.open(a, shm, total);
+    defer mapping.deinit();
+    const flat = mapping.bytes;
 
     const cycle_ns: u64 = @as(u64, cycle_override orelse prog.cycle_us) * 1000;
     std.debug.print("mc7plc: {s}  backend={s}  shm={s} ({d} KiB, {d} DBs)  cycle={d} us\n", .{ prog.parsed.value.name, @tagName(kind), shm, total / 1024, max_dbs, cycle_ns / 1000 });

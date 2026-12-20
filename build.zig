@@ -7,6 +7,8 @@ pub fn build(b: *std.Build) void {
     const use_libc = false; // the VM needs no libc: transcendentals are computed in src/xmath.zig
     const mod = b.addModule("mc7vm", .{ .root_source_file = b.path("src/root.zig"), .target = target, .optimize = optimize, .link_libc = use_libc });
 
+    if (target.result.os.tag == .windows) mod.linkSystemLibrary("kernel32", .{});
+
     // runner CLI
     const exe = b.addExecutable(.{
         .name = "mc7run",
@@ -59,6 +61,7 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         }),
     });
+    if (target.result.os.tag == .windows) lib.root_module.linkSystemLibrary("kernel32", .{});
     b.installArtifact(lib);
 
     const tests = b.addTest(.{ .root_module = b.createModule(.{

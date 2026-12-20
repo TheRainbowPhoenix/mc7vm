@@ -1,0 +1,518 @@
+[
+ {
+  "file": "examples/gap_survey/ax_style.st",
+  "block": "F_Math",
+  "status": "ok",
+  "why": ""
+ },
+ {
+  "file": "examples/gap_survey/ax_style.st",
+  "block": "F_Trunc",
+  "status": "ok",
+  "why": ""
+ },
+ {
+  "file": "examples/gap_survey/ax_style.st",
+  "block": "F_NormScale",
+  "status": "ok",
+  "why": ""
+ },
+ {
+  "file": "examples/gap_survey/ax_style.st",
+  "block": "F_Mod",
+  "status": "ok",
+  "why": ""
+ },
+ {
+  "file": "examples/gap_survey/ax_style.st",
+  "block": "F_Bits",
+  "status": "ok",
+  "why": ""
+ },
+ {
+  "file": "examples/gap_survey/ax_style.st",
+  "block": "FB_Counter",
+  "status": "ok",
+  "why": ""
+ },
+ {
+  "file": "examples/gap_survey/ax_style.st",
+  "block": "FB_Timer",
+  "status": "ok",
+  "why": ""
+ },
+ {
+  "file": "examples/gap_survey/ax_style.st",
+  "block": "FB_Edge",
+  "status": "ok",
+  "why": ""
+ },
+ {
+  "file": "examples/gap_survey/ax_style.st",
+  "block": "FB_Bistable",
+  "status": "ok",
+  "why": ""
+ },
+ {
+  "file": "examples/gap_survey/ax_style.st",
+  "block": "FB_String",
+  "status": "ok",
+  "why": ""
+ },
+ {
+  "file": "examples/gap_survey/ax_style.st",
+  "block": "FB_StrConv",
+  "status": "reject",
+  "why": "CONVERT,slot:6 7/1"
+ },
+ {
+  "file": "examples/gap_survey/ax_style.st",
+  "block": "FB_Struct",
+  "status": "ok",
+  "why": ""
+ },
+ {
+  "file": "examples/gap_survey/ax_style.st",
+  "block": "FB_Array",
+  "status": "ok",
+  "why": ""
+ },
+ {
+  "file": "examples/gap_survey/ax_style.st",
+  "block": "FB_Case",
+  "status": "ok",
+  "why": ""
+ },
+ {
+  "file": "examples/gap_survey/ax_style.st",
+  "block": "FB_SysCall",
+  "status": "callee",
+  "why": "CALL(105): calls a block / system block; run it linked (st2oms + mc7cpu)"
+ },
+ {
+  "file": "examples/gap_survey/ax_style.st",
+  "block": "FB_Conv",
+  "status": "ok",
+  "why": ""
+ },
+ {
+  "file": "examples/gap_survey/ax_style.st",
+  "block": "F_Ref",
+  "status": "ok",
+  "why": ""
+ },
+ {
+  "file": "examples/gap_survey/ax_style.st",
+  "block": "FB_Calls",
+  "status": "ok",
+  "why": ""
+ },
+ {
+  "file": "examples/gap_survey/ax_style.st",
+  "block": "FB_Variant",
+  "status": "ok",
+  "why": ""
+ },
+ {
+  "file": "examples/station.st",
+  "block": "Scale",
+  "status": "ok",
+  "why": ""
+ },
+ {
+  "file": "examples/station.st",
+  "block": "Motor",
+  "status": "ok",
+  "why": ""
+ },
+ {
+  "file": "examples/station.st",
+  "block": "Hysteresis",
+  "status": "ok",
+  "why": ""
+ },
+ {
+  "file": "examples/station.st",
+  "block": "Blinker",
+  "status": "ok",
+  "why": ""
+ },
+ {
+  "file": "examples/station.st",
+  "block": "Station",
+  "status": "ok",
+  "why": ""
+ },
+ {
+  "file": "examples/alarm_demo/alarm_fb.st",
+  "block": "AlarmFB",
+  "status": "callee",
+  "why": "CALL(105): calls a block / system block; run it linked (st2oms + mc7cpu)"
+ },
+ {
+  "file": "examples/alarm_demo/alarm_fb.st",
+  "block": "Main",
+  "status": "ok",
+  "why": ""
+ },
+ {
+  "file": "4ae8c490-ST_GPS_UTM.st",
+  "block": "*",
+  "status": "fragment",
+  "why": "SyntaxError: no FUNCTION, FUNCTION_BLOCK, or PROGRAM declaration found"
+ },
+ {
+  "file": "tests/st/gps_utm_paste.st",
+  "block": "*",
+  "status": "fragment",
+  "why": "SyntaxError: no FUNCTION, FUNCTION_BLOCK, or PROGRAM declaration found"
+ },
+ {
+  "file": "tests/st/s01_compare.st",
+  "block": "S01",
+  "status": "ok",
+  "why": ""
+ },
+ {
+  "file": "tests/corpus/src2/b01_cmp_all.st",
+  "block": "B01",
+  "status": "ok",
+  "why": ""
+ },
+ {
+  "file": "tests/corpus/src2/b02_bitword.st",
+  "block": "B02",
+  "status": "ok",
+  "why": ""
+ },
+ {
+  "file": "tests/corpus/src2/b03_conv.st",
+  "block": "B03",
+  "status": "ok",
+  "why": ""
+ },
+ {
+  "file": "tests/corpus/src2/b04_math.st",
+  "block": "B04",
+  "status": "ok",
+  "why": ""
+ },
+ {
+  "file": "tests/corpus/src2/b05_repeat.st",
+  "block": "B05",
+  "status": "ok",
+  "why": ""
+ },
+ {
+  "file": "tests/corpus/src2/b06_array2d.st",
+  "block": "B06",
+  "status": "ok",
+  "why": ""
+ },
+ {
+  "file": "tests/corpus/src2/b07_struct.st",
+  "block": "B07",
+  "status": "ok",
+  "why": ""
+ },
+ {
+  "file": "tests/corpus/src2/b08_enum.st",
+  "block": "B08",
+  "status": "ok",
+  "why": ""
+ },
+ {
+  "file": "tests/corpus/src2/b09_fbchain.st",
+  "block": "InnerFB",
+  "status": "ok",
+  "why": ""
+ },
+ {
+  "file": "tests/corpus/src2/b09_fbchain.st",
+  "block": "OuterFB",
+  "status": "ok",
+  "why": ""
+ },
+ {
+  "file": "tests/corpus/src2/b09_fbchain.st",
+  "block": "B09",
+  "status": "ok",
+  "why": ""
+ },
+ {
+  "file": "tests/corpus/src2/b10_fcchain.st",
+  "block": "AddMul",
+  "status": "ok",
+  "why": ""
+ },
+ {
+  "file": "tests/corpus/src2/b10_fcchain.st",
+  "block": "DoubleIt",
+  "status": "ok",
+  "why": ""
+ },
+ {
+  "file": "tests/corpus/src2/b10_fcchain.st",
+  "block": "Compose",
+  "status": "ok",
+  "why": ""
+ },
+ {
+  "file": "tests/corpus/src2/b10_fcchain.st",
+  "block": "B10",
+  "status": "ok",
+  "why": ""
+ },
+ {
+  "file": "tests/corpus/src2/b11_wide.st",
+  "block": "B11",
+  "status": "ok",
+  "why": ""
+ },
+ {
+  "file": "tests/corpus/src2/b12_io.st",
+  "block": "B12",
+  "status": "ok",
+  "why": ""
+ },
+ {
+  "file": "tests/corpus/src2/b13_string.st",
+  "block": "B13",
+  "status": "ok",
+  "why": ""
+ },
+ {
+  "file": "tests/corpus/src2/b14_trig.st",
+  "block": "B14Trig",
+  "status": "ok",
+  "why": ""
+ },
+ {
+  "file": "tests/corpus/src2/b14_trig.st",
+  "block": "B14P",
+  "status": "ok",
+  "why": ""
+ },
+ {
+  "file": "examples/pumping_station/Program blocks/AlarmCode.scl",
+  "block": "ComputeAlarmCode",
+  "status": "ok",
+  "why": ""
+ },
+ {
+  "file": "examples/pumping_station/Program blocks/AlarmDB.scl",
+  "block": "*",
+  "status": "project",
+  "why": "SyntaxError: no FUNCTION, FUNCTION_BLOCK, or PROGRAM declaration found"
+ },
+ {
+  "file": "examples/pumping_station/Program blocks/AlarmManager.scl",
+  "block": "AlarmManager",
+  "status": "ok",
+  "why": ""
+ },
+ {
+  "file": "examples/pumping_station/Program blocks/Analytics.scl",
+  "block": "*",
+  "status": "project",
+  "why": "SyntaxError: no FUNCTION, FUNCTION_BLOCK, or PROGRAM declaration found"
+ },
+ {
+  "file": "examples/pumping_station/Program blocks/AnalyticsUpdate.scl",
+  "block": "*",
+  "status": "project",
+  "why": "AsmError: symbolic global access \"Analytics\".AvgSpeed needs a DB layout to encode (MC7+ stores DB number + byte offset);"
+ },
+ {
+  "file": "examples/pumping_station/Program blocks/Config.scl",
+  "block": "*",
+  "status": "project",
+  "why": "SyntaxError: no FUNCTION, FUNCTION_BLOCK, or PROGRAM declaration found"
+ },
+ {
+  "file": "examples/pumping_station/Program blocks/HMI_Commands.scl",
+  "block": "*",
+  "status": "project",
+  "why": "SyntaxError: no FUNCTION, FUNCTION_BLOCK, or PROGRAM declaration found"
+ },
+ {
+  "file": "examples/pumping_station/Program blocks/HMI_Status.scl",
+  "block": "*",
+  "status": "project",
+  "why": "SyntaxError: no FUNCTION, FUNCTION_BLOCK, or PROGRAM declaration found"
+ },
+ {
+  "file": "examples/pumping_station/Program blocks/Main.scl",
+  "block": "*",
+  "status": "project",
+  "why": "SyntaxError: no FUNCTION, FUNCTION_BLOCK, or PROGRAM declaration found"
+ },
+ {
+  "file": "examples/pumping_station/Program blocks/Mode.scl",
+  "block": "SelectMode",
+  "status": "ok",
+  "why": ""
+ },
+ {
+  "file": "examples/pumping_station/Program blocks/Pump1DB.scl",
+  "block": "*",
+  "status": "project",
+  "why": "SyntaxError: no FUNCTION, FUNCTION_BLOCK, or PROGRAM declaration found"
+ },
+ {
+  "file": "examples/pumping_station/Program blocks/Pump2DB.scl",
+  "block": "*",
+  "status": "project",
+  "why": "SyntaxError: no FUNCTION, FUNCTION_BLOCK, or PROGRAM declaration found"
+ },
+ {
+  "file": "examples/pumping_station/Program blocks/PumpFB.scl",
+  "block": "PumpFB",
+  "status": "callee",
+  "why": "CALL(104): calls a block / system block; run it linked (st2oms + mc7cpu)"
+ },
+ {
+  "file": "examples/pumping_station/Program blocks/Ramp.scl",
+  "block": "RampStep",
+  "status": "ok",
+  "why": ""
+ },
+ {
+  "file": "examples/pumping_station/Program blocks/SafetyFallback.scl",
+  "block": "SafetyFallback",
+  "status": "ok",
+  "why": ""
+ },
+ {
+  "file": "examples/pumping_station/Program blocks/Scheduler.scl",
+  "block": "PumpDemand",
+  "status": "ok",
+  "why": ""
+ },
+ {
+  "file": "examples/pumping_station/Program blocks/State.scl",
+  "block": "*",
+  "status": "project",
+  "why": "SyntaxError: no FUNCTION, FUNCTION_BLOCK, or PROGRAM declaration found"
+ },
+ {
+  "file": "tests/fld/demo.xml",
+  "block": "Demo",
+  "status": "ok",
+  "why": ""
+ },
+ {
+  "file": "tests/fld/simple_set.xml",
+  "block": "*",
+  "status": "project",
+  "why": "AsmError: symbolic global access \"ToSafety\".reset needs a DB layout to encode (MC7+ stores DB number + byte offset); use"
+ },
+ {
+  "file": "tests/fbdplc_testdata/blocks/DoubleAnd.xml",
+  "block": "DoubleAnd",
+  "status": "callee",
+  "why": "CALL(104): calls a block / system block; run it linked (st2oms + mc7cpu)"
+ },
+ {
+  "file": "tests/fbdplc_testdata/blocks/NoOp.xml",
+  "block": "NoOp",
+  "status": "ok",
+  "why": ""
+ },
+ {
+  "file": "tests/fbdplc_testdata/blocks/TestSuite.xml",
+  "block": "TestSuite",
+  "status": "callee",
+  "why": "CALL(104): calls a block / system block; run it linked (st2oms + mc7cpu)"
+ },
+ {
+  "file": "tests/fbdplc_testdata/blocks/UserAdd.xml",
+  "block": "UserAdd",
+  "status": "ok",
+  "why": ""
+ },
+ {
+  "file": "tests/fbdplc_testdata/blocks/UserAnd.xml",
+  "block": "UserAnd",
+  "status": "ok",
+  "why": ""
+ },
+ {
+  "file": "tests/fbdplc_testdata/blocks/UserSet.xml",
+  "block": "UserSet",
+  "status": "ok",
+  "why": ""
+ },
+ {
+  "file": "tests/fbdplc_testdata/blocks/UserSetTest.xml",
+  "block": "UserSetTest",
+  "status": "callee",
+  "why": "CALL(104): calls a block / system block; run it linked (st2oms + mc7cpu)"
+ },
+ {
+  "file": "tests/fbdplc_testdata/blocks/constants.xml",
+  "block": "*",
+  "status": "fragment",
+  "why": "AsmError: no frame offset for ton (run expand.layout_frame)"
+ },
+ {
+  "file": "tests/fbdplc_testdata/blocks/fc_call.xml",
+  "block": "Fragment",
+  "status": "callee",
+  "why": "CALL(104): calls a block / system block; run it linked (st2oms + mc7cpu)"
+ },
+ {
+  "file": "tests/fbdplc_testdata/blocks/negate.xml",
+  "block": "*",
+  "status": "fragment",
+  "why": "AsmError: no frame offset for fault_clear (run expand.layout_frame)"
+ },
+ {
+  "file": "tests/fbdplc_testdata/blocks/simple_or.xml",
+  "block": "*",
+  "status": "project",
+  "why": "AsmError: symbolic global access \"ToSafety\".a needs a DB layout to encode (MC7+ stores DB number + byte offset); use abs"
+ },
+ {
+  "file": "tests/fbdplc_testdata/blocks/simple_pbox.xml",
+  "block": "*",
+  "status": "fragment",
+  "why": "AsmError: no frame offset for rising_a_or_b (run expand.layout_frame)"
+ },
+ {
+  "file": "tests/fbdplc_testdata/blocks/simple_set.xml",
+  "block": "*",
+  "status": "project",
+  "why": "AsmError: symbolic global access \"ToSafety\".reset needs a DB layout to encode (MC7+ stores DB number + byte offset); use"
+ },
+ {
+  "file": "tests/fbdplc_testdata/blocks/threeway.xml",
+  "block": "*",
+  "status": "project",
+  "why": "AsmError: symbolic global access \"ToSafety\".a needs a DB layout to encode (MC7+ stores DB number + byte offset); use abs"
+ },
+ {
+  "file": "tests/fbdplc_testdata/blocks/two_assignments.xml",
+  "block": "*",
+  "status": "fragment",
+  "why": "AsmError: no frame offset for a (run expand.layout_frame)"
+ },
+ {
+  "file": "tests/fbdplc_testdata/blocks/two_nets.xml",
+  "block": "*",
+  "status": "fragment",
+  "why": "AsmError: no frame offset for a (run expand.layout_frame)"
+ },
+ {
+  "file": "examples/pumping_station/Program blocks/FBD_Metrics.xml",
+  "block": "FBD_Metrics",
+  "status": "ok",
+  "why": ""
+ },
+ {
+  "file": "examples/pumping_station/Program blocks/LAD_Safety.xml",
+  "block": "LAD_Safety",
+  "status": "ok",
+  "why": ""
+ }
+]

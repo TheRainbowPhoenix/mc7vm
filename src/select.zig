@@ -4,7 +4,15 @@ const tmpl = @import("gen/tmpl.zig");
 
 pub fn typeCode(t: u8) ?u8 {
     for (tmpl.dll_type_code) |e| if (e.t == t) return e.code;
-    return null;
+    // compare-only selector codes, recovered from the DLL's compile of LD_CMP :<type> (template 408 / 438 / 468 / 398) [T]
+    return switch (t) {
+        80, 38 => 18, // Offset (decoded type 38)
+        60 => 19, // ARef
+        20 => 20, // Pointer
+        22 => 21, // Any (EQ / NE only)
+        62 => 30, // WString (the String / WString codings of the STR_* rows)
+        else => null,
+    };
 }
 
 /// The IEC counter/convert family (CD_IEC, CU_IEC, CV, PV) keys its selector with a second code space.

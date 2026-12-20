@@ -33,7 +33,7 @@ fn isTimerOp(name: []const u8) bool {
 /// NADDR base set (vm.zig naddrOp): the recorded verdicts (7/1) came from probes whose block header declared no pointer slots; with
 /// the slots declared (tools/dllc.py header) the DLL compiles and runs every shape in tools/diff_naddr.py [T]
 fn isNaddrBase(name: []const u8) bool {
-    for ([_][]const u8{ "NADDR", "NADDR_GRANT", "NADDR_GRANT_LEN", "NADDR_NIL", "NADDR_OFFSET", "NADDR_DB", "MOVE_NADDR", "MOVE_NADDR_GRANT", "IS_NIL", "IS_GRANTED", "MOVE_NADDR_3" }) |n| if (std.mem.eql(u8, name, n)) return true;
+    for ([_][]const u8{ "NADDR", "NADDR_GRANT", "NADDR_GRANT_LEN", "NADDR_NIL", "NADDR_OFFSET", "NADDR_DB", "MOVE_NADDR", "MOVE_NADDR_GRANT", "IS_NIL", "IS_GRANTED", "MOVE_NADDR_3", "NADDR_DIRECT", "NADDR_AREA", "MOVE_OFFSET", "MOVE_AREA", "MOVE_DBNO", "MOVE_DBLEN", "IS_DB_READONLY", "IS_CLASSIC", "MOVE_NADDR_4", "MOVE_NADDR_5", "MOVE_NADDR_6", "KEEP_GRANTED" }) |n| if (std.mem.eql(u8, name, n)) return true;
     return false;
 }
 /// true = behave exactly like the DLL's compiler: reject the VM-extension ops (BBOOL family, MOVE_BOOL_18/81, JMP_BBOOL) the DLL has no template for
@@ -138,6 +138,12 @@ fn sizeCode(t: u8) ?u8 {
         dec.OT.LWord, dec.OT.LInt, dec.OT.ULInt, dec.OT.LReal => 8,
         11 => 4, // Time: IEC timer type parameter (TON :Time)
         64 => 8, // LTime (TON :LTime)
+        61 => 2, // WChar (STR_GET / STR_SET / STR_CHAR on WString)
+        // operands of the raw compares (*_CMP / JMP_CMP :Offset / ARef / Pointer / Any): descriptor size = byte count (DLL compile) [T]
+        80, 38 => if (cmp_raw) 3 else null,
+        60 => if (cmp_raw) 4 else null,
+        20 => if (cmp_raw) 6 else null,
+        22 => if (cmp_raw) 10 else null,
         else => blk: {
             if (debug) std.debug.print("  no size code for type {d}\n", .{t});
             break :blk null;
@@ -158,6 +164,8 @@ fn areaWire(area: u16) ?u8 {
 pub const Unsupported = error{ UnsupportedForm, UnsupportedType };
 
 var ind_bit_ok: bool = false;
+var struct_op: bool = false;
+var cmp_raw: bool = false;
 const naddr_write_flag: u8 = 0x10;
 /// block-call sequence state while compiling (CALL_INDEX .. CALL_EXECUTE .. CALL_FRAME_CLEAR): 0 closed, 1 after CALL_INDEX, 2 after CALL_EXECUTE.
 /// The DLL accepts @SC / @PC operands only inside a sequence (elsewhere it silently stops the stream) and rejects mis-ordered sequences (status 67).
@@ -182,7 +190,7 @@ fn encodeOperand(o: dec.Operand, t: ?u8, raw: bool, iec_size: u8) Unsupported!En
         const aw = areaWire(o.area) orelse return error.UnsupportedForm;
         return Enc1{ .desc = 0, .n = 1, .pay = .{ (@as(u32, aw) << 24) | @as(u32, @intCast(o.off)), 0 } };
     }
-    if ((t orelse o.dt) == dec.OT.String) {
+    if ((t orelse o.dt) == dec.OT.String or (t orelse o.dt) == dec.OT.WString) {
         // STRING operands (descriptor 9): %L strings carry the raw bit address, literals point into the constant pool (area 8, bit offset)
         if (o.kind == .imm and o.cx == .latin1) return Enc1{ .desc = 0x09, .n = 1, .pay = .{ 0x08000000 | @as(u32, @intCast(o.off * 8)), 0 } };
         if (o.kind == .mem) {
@@ -321,8 +329,9 @@ fn encodeOperand(o: dec.Operand, t: ?u8, raw: bool, iec_size: u8) Unsupported!En
             //   granted (access bit 1): descriptor 0x9s / 0x8s -- payload = CTX BYTE OFFSET of the slot struct (@PB = 3350+52n,
             //     @PL = 456+52n), then the bit offset / the ctx offset of the native slot holding the BE bit index;
             //   not granted: descriptor 0x7s / 0x6s -- payload = slot word (0xA8/0xB8 | 2 if type_safe, | n), then the bit offset / index word.
-            const sz = (if ((t orelse o.dt) == dec.OT.String) @as(u8, 9) else sizeCode(t orelse o.dt)) orelse return error.UnsupportedType;
-            if (sz == 0 and !ind_bit_ok) return error.UnsupportedForm; // bit-sized indirect operands are dropped by the DLL's compile (JMP_BOOL keeps them)
+            // untyped (struct) operand of the *_STRUCT ops: size code 0 (DLL: MOVE_STRUCT [@PL.1 + 0] -> descriptor 0x70 / 0x71 written)
+            const sz = (if ((t orelse o.dt) == dec.OT.String or (t orelse o.dt) == dec.OT.WString) @as(u8, 9) else if (struct_op and (t orelse o.dt) == 0) @as(u8, 0) else sizeCode(t orelse o.dt)) orelse return error.UnsupportedType;
+            _ = ind_bit_ok; // bit-sized indirect operands: the DLL compiles and runs them ([T] tools/diff_naddr.py LD / A / O / ST on [@PL.0 + bit])
             const blk = o.base_scope == dec.Scope.NativeBlock;
             if (o.granted) {
                 const ctxoff: u32 = (if (blk) @as(u32, 3350) else 456) + 52 * o.base_num;
@@ -562,6 +571,10 @@ fn buildBlob(em: *Emit, s: dec.Stmt, p: Parts, target: ?u32, skip_last_ident: bo
     const n = if (skip_last_ident and p.nidents > 0) p.nidents - 1 else p.nidents;
     // collect encodings first (so errors leave the arena untouched)
     ind_bit_ok = opIs(s.op, "JMP_BOOL");
+    struct_op = std.mem.endsWith(u8, dec.opName(s.op), "_STRUCT");
+    defer struct_op = false;
+    cmp_raw = opIs(s.op, "LD_CMP") or opIs(s.op, "A_CMP") or opIs(s.op, "O_CMP") or opIs(s.op, "X_CMP") or opIs(s.op, "JMP_CMP");
+    defer cmp_raw = false;
     var encs: [16]Enc1 = undefined;
     for (0..n) |i| {
         const id = p.idents[i];
@@ -579,6 +592,13 @@ fn buildBlob(em: *Emit, s: dec.Stmt, p: Parts, target: ?u32, skip_last_ident: bo
         };
     }
     if (target) |t| em.blobs.append(em.a, t) catch return error.UnsupportedForm;
+    // NADDR_GRANT / NADDR_GRANT_LEN / MOVE_NADDR_GRANT: the length (a mode-3 static operand) is a leading blob word in front of the
+    // statement address, not an operand; no write mask; {WRITE} = 0x40000000 in the count word (DLL compile, tools/gen_struct_corpus.py)
+    const lead_grant = opIs(s.op, "NADDR_GRANT") or opIs(s.op, "NADDR_GRANT_LEN") or opIs(s.op, "MOVE_NADDR_GRANT");
+    if (lead_grant) {
+        if (n == 0 or p.idents[0].o.kind != .imm) return error.UnsupportedForm;
+        em.blobs.append(em.a, @truncate(p.idents[0].o.value)) catch return error.UnsupportedForm;
+    }
     if (pending_ret) |r| {
         em.blobs.append(em.a, r) catch return error.UnsupportedForm;
         pending_ret = null;
@@ -587,18 +607,37 @@ fn buildBlob(em: *Emit, s: dec.Stmt, p: Parts, target: ?u32, skip_last_ident: bo
     for (0..p.nidents) |i| if (p.idents[i].w) {
         wmask |= @as(u32, 1) << @intCast(i);
     };
+    var n_all = n;
+    if (lead_grant) {
+        for (1..n) |i| encs[i - 1] = encs[i];
+        n_all = n - 1;
+        wmask = 0;
+    }
+    if (struct_op) {
+        // DLL blobs (tools/dllc.py): a written struct operand carries descriptor bit 0 (0x01 direct, 0x71 indirect); MOVE_STRUCT has a
+        // 4th operand, a written byte immediate 0xff (descriptor 0xb1) -> write mask 0xa
+        // MOVE_STRUCT / RESET_STRUCT: every struct operand carries descriptor bit 0 (0x01 / 0x71); CMP_STRUCT: none
+        if (!std.mem.endsWith(u8, dec.opName(s.op), "_CMP_STRUCT")) for (0..n) |i| if (encs[i].desc == 0 or encs[i].desc == 0x70) {
+            encs[i].desc |= 1;
+        };
+        if (opIs(s.op, "MOVE_STRUCT") and n == 3) {
+            encs[3] = .{ .desc = 0xb1, .n = 1, .pay = .{ 0xff, 0 } };
+            n_all = 4;
+            wmask |= 1 << 3;
+        }
+    }
     if (opIs(s.op, "JMP_IN")) wmask = 0; // the DLL does not flag the local32 operand as written
     const wr: u32 = (wmask << 16) | (if ((opIs(s.op, "JMP_BOOL") or opIs(s.op, "JMP_CMP_IN")) and s.flags & 2 != 0) @as(u32, 0x10000000) else 0) | (if (opIs(s.op, "LD_CMP_STR")) (@as(u32, if (p.cond) |c| (condClass(c) orelse 0) else 0) << 24) else 0);
     em.blobs.append(em.a, s.sac) catch return error.UnsupportedForm;
-    em.blobs.append(em.a, @as(u32, @intCast(n)) | wr | (if (s.flags & 8 != 0) @as(u32, 0x80000000) else 0)) catch return error.UnsupportedForm; // flag ENO = index 3 = {ENO}
-    const nd = @max(1, (n + 3) / 4);
+    em.blobs.append(em.a, @as(u32, @intCast(n_all)) | wr | (if (lead_grant and s.flags & naddr_write_flag != 0) @as(u32, 0x40000000) else 0) | (if (s.flags & 8 != 0) @as(u32, 0x80000000) else 0)) catch return error.UnsupportedForm; // flag ENO = index 3 = {ENO}
+    const nd = @max(1, (n_all + 3) / 4);
     var d: usize = 0;
     while (d < nd) : (d += 1) {
         var w: u32 = 0;
         var k: usize = 0;
         while (k < 4) : (k += 1) {
             const idx = d * 4 + k;
-            if (idx < n) w |= @as(u32, encs[idx].desc) << @intCast(8 * k);
+            if (idx < n_all) w |= @as(u32, encs[idx].desc) << @intCast(8 * k);
         }
         if (d == 0 and opIs(s.op, "CONVERT") and n == 2 and p.ntypes >= 2) {
             w |= @as(u32, convCode(p.types[0])) << 16;
@@ -607,11 +646,11 @@ fn buildBlob(em: *Emit, s: dec.Stmt, p: Parts, target: ?u32, skip_last_ident: bo
         em.blobs.append(em.a, w) catch return error.UnsupportedForm;
     }
     // string operands (descriptor 9) are preceded by one zero word in the payload area
-    for (encs[0..n]) |e1| if ((e1.desc & 0x0f) == 9) {
+    for (encs[0..n_all]) |e1| if ((e1.desc & 0x0f) == 9) {
         em.blobs.append(em.a, 0) catch return error.UnsupportedForm;
         break;
     };
-    for (0..n) |i| {
+    for (0..n_all) |i| {
         em.blobs.append(em.a, encs[i].pay[0]) catch return error.UnsupportedForm;
         if (encs[i].n == 2) em.blobs.append(em.a, encs[i].pay[1]) catch return error.UnsupportedForm;
     }
@@ -833,7 +872,8 @@ pub fn compile(a: std.mem.Allocator, prog: *const dec.Program, code_len: usize) 
             var sel2 = t2;
             if (opIs(s.op, "MOVE_BOOL") or opIs(s.op, "MOVE_BOOL_18") or opIs(s.op, "MOVE_BOOL_81")) sel1 = select.codeToType(1);
             if (opIs(s.op, "FILL_BOOL_BLOCK") or opIs(s.op, "MOVE_BOOL_BLOCK")) sel1 = select.codeToType(1);
-            if (opIs(s.op, "STR_LEN") or opIs(s.op, "STR_FIND") or opIs(s.op, "STR_CHAR")) { // result type first, the String/WString coding selects
+            if (opIs(s.op, "STR_LEN") or opIs(s.op, "STR_FIND") or opIs(s.op, "STR_CHAR") or opIs(s.op, "STR_GET") or opIs(s.op, "NORMALIZE") or opIs(s.op, "POW_I")) {
+                // the selector is the 2nd type parameter (NORMALIZE: the input type after the Real/LReal coding; POW_I: the exponent type) // result type first, the String/WString coding selects
                 sel1 = t2;
                 sel2 = null;
             }

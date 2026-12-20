@@ -6,28 +6,9 @@
 const std = @import("std");
 const mc7 = @import("mc7vm");
 
-const c = struct {
-    extern "c" fn open(path: [*:0]const u8, flags: c_int, mode: c_uint) c_int;
-    extern "c" fn ftruncate(fd: c_int, len: i64) c_int;
-    extern "c" fn mmap(addr: ?*anyopaque, len: usize, prot: c_int, flags: c_int, fd: c_int, off: i64) ?*anyopaque;
-    extern "c" fn getpid() c_int;
-    extern "c" fn clock_gettime(clk: c_int, ts: *Ts) c_int;
-    extern "c" fn clock_nanosleep(clk: c_int, flags: c_int, req: *const Ts, rem: ?*Ts) c_int;
-    const Ts = extern struct { sec: i64, nsec: i64 };
-};
+const osl = mc7.os;
 fn nowNs() u64 {
-    var ts: c.Ts = undefined;
-    _ = c.clock_gettime(1, &ts);
-    return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
-}
-
-fn mapFile(path: [:0]const u8, len: usize) ![]u8 {
-    const fd = c.open(path.ptr, 2 | 0o100, 0o666);
-    if (fd < 0) return error.OpenFailed;
-    if (c.ftruncate(fd, @intCast(len)) != 0) return error.TruncFailed;
-    const p = c.mmap(null, len, 3, 1, fd, 0) orelse return error.MmapFailed;
-    if (@intFromPtr(p) == std.math.maxInt(usize)) return error.MmapFailed;
-    return @as([*]u8, @ptrCast(p))[0..len];
+    return osl.monoNs();
 }
 
 /// Execute one control-block request (include/mc7ctl.h).  Returns the result word.
@@ -94,7 +75,8 @@ fn publish(k: *mc7.ctl.Ctl, cpu: *mc7.cpu.Cpu, rejected: u32, agg: *const mc7.cp
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const a = init.gpa;
-    var args = std.process.Args.Iterator.init(init.minimal.args);
+    var args = try std.process.Args.Iterator.initAllocator(init.minimal.args, a);
+    defer args.deinit();
     _ = args.next();
     var flash_dir: ?[]const u8 = null;
     var download: ?[]const u8 = null;
@@ -150,14 +132,17 @@ pub fn main(init: std.process.Init) !void {
 
     // shm (same layout/size as z7's storage.zig)
     const total = mc7.mem.z7.db_start + max_dbs * mc7.mem.z7.db_size;
-    const shm_z = try a.dupeSentinel(u8, shm, 0);
-    defer a.free(shm_z);
-    const flat = try mapFile(shm_z, total);
+    const shm_mapping = try osl.Mapping.open(a, shm, total);
+    defer shm_mapping.deinit();
+    const flat = shm_mapping.bytes;
     var ctl: ?*mc7.ctl.Ctl = null;
-    if (ctl_path) |cp| {
-        const cz = try a.dupeSentinel(u8, cp, 0);
-        defer a.free(cz);
-        const m = try mapFile(cz, mc7.ctl.header_size + ctl_capacity);
+    const ctl_mapping: ?osl.Mapping = if (ctl_path) |cp|
+        try osl.Mapping.open(a, cp, mc7.ctl.header_size + ctl_capacity)
+    else
+        null;
+    defer if (ctl_mapping) |mapping| mapping.deinit();
+    if (ctl_mapping) |mapping| {
+        const m = mapping.bytes;
         const k: *mc7.ctl.Ctl = @ptrCast(@alignCast(m.ptr));
         if (k.magic != mc7.ctl.magic or k.version != mc7.ctl.version) {
             @memset(m[0..mc7.ctl.header_size], 0);
@@ -167,7 +152,7 @@ pub fn main(init: std.process.Init) !void {
         }
         k.payload_capacity = @intCast(ctl_capacity);
         k.ack_seq = @atomicLoad(u32, &k.req_seq, .acquire); // requests from before this start are dropped
-        k.cpu_pid = @intCast(c.getpid());
+        k.cpu_pid = @intCast(osl.getpid());
         k.cycle_us = @intCast(cycle_us);
         k.state = @intFromEnum(mc7.ctl.State.boot);
         @atomicStore(u32, &k.magic, mc7.ctl.magic, .release);
@@ -218,13 +203,7 @@ pub fn main(init: std.process.Init) !void {
         } else if (n >= cycles) break;
         const period: u64 = if (cycle_us > 0) cycle_us else if (!running) 250 else 0; // STOP: poll the control block every 250 us
         if (period > 0) {
-            const next = ts + period * 1000;
-            const now = nowNs();
-            if (next > now) {
-                const d = next - now;
-                const req = c.Ts{ .sec = @intCast(d / 1_000_000_000), .nsec = @intCast(d % 1_000_000_000) };
-                _ = c.clock_nanosleep(1, 0, &req, null);
-            }
+            osl.sleepUntil(ts + period * 1000);
         }
     }
     const el = @as(f64, @floatFromInt(nowNs() - t0)) / 1e9;
