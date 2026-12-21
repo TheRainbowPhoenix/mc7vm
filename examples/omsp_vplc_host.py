@@ -377,6 +377,11 @@ def cpu_state(): return 8 if struct.unpack_from('<I', ctl_map, 36)[0] == 2 else 
 def c_live_read(user, rid, aid, path, plen, out, cap, outlen):
     try:
         p = [path[i] for i in range(plen)]
+        if aid == (2237 << 16 | 3486) and not p and rid in live.get('dis', []):
+            # AX tools (plc-info, plc-control) read the member as one id: AttributeId.DIS_OperatingState = 0x08BD0D9E =
+            # 2237 << 16 | 3486 [D: AX.Simatic.OMS.Commons AttributeId.cs, PlcStateHandling.GetPlcState]
+            raw = b'\x00\x08' + svlq(cpu_state())
+            ctypes.memmove(out, raw, len(raw)); outlen[0] = len(raw); return 0
         if aid != 2237 or rid not in dis_stored or not dis_stored[rid]: return NOT_FOUND
         if p == [3486]: raw = b'\x00\x08' + svlq(cpu_state())
         elif not p:
