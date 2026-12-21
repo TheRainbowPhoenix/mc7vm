@@ -3,7 +3,7 @@
 import os, sys, json, struct, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, '..', 'python')); sys.path.insert(0, os.path.join(HERE, '..', 'examples'))
-os.environ.setdefault('ZYM_ROOT', '/home/claude/zym/zymatik-master')
+os.environ.setdefault('ZYM_ROOT', os.path.abspath(os.path.join(HERE, '..', 'third_party', 'zymatik')))
 import mc7vm, gps_pkg as G
 lib = mc7vm.load()
 pk, off = G.build()

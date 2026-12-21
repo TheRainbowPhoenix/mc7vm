@@ -14,9 +14,10 @@
 import os, sys, copy
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, '..', 'python'))
-ZYM = os.environ.setdefault('ZYM_ROOT', '/home/claude/zym/zymatik-master')
+ZYM = os.environ.setdefault('ZYM_ROOT', os.path.abspath(os.environ.get('ZYM_ROOT') or os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'third_party', 'zymatik')))
 sys.path.insert(0, os.path.join(ZYM, 'tools', 'x86_oracle'))
 import pkgbuild as P
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'tools'))  # tools/utm_diff.py
 import utm_diff as U
 from zymatik.mc7plus import ir
 from zymatik.mc7plus.ir import NativePointerOffset, LocalAddress

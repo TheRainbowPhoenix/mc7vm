@@ -6,7 +6,7 @@ For every (operator, type-group) program the REAL x86 mc7p_compile_block accepts
 Usage: ZYM_VPLC_DLL_BIN=... python3 gen_corpus.py OUT.jsonl [name-prefix ...]
 """
 import os, sys, json, struct, itertools
-ZYM = os.environ.get('ZYM_ROOT', '/home/claude/zym/zymatik-master')
+ZYM = os.path.abspath(os.environ.get('ZYM_ROOT') or os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'third_party', 'zymatik'))
 sys.path.insert(0, ZYM); sys.path.insert(0, os.path.join(ZYM, 'tools', 'x86_oracle'))
 import diff_ops as D
 from diff_ops import *   # noqa

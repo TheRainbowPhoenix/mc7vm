@@ -1,7 +1,7 @@
 # -*- coding: ascii -*-
 """Emit src/gen/enc.zig + src/gen/tmpl.zig from the zymatik tables (wire encoding table, x86 template tables)."""
 import os, sys, json
-ZYM = os.environ.get('ZYM_ROOT', '/home/claude/zym/zymatik-master')
+ZYM = os.path.abspath(os.environ.get('ZYM_ROOT') or os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'third_party', 'zymatik'))
 sys.path.insert(0, ZYM)
 from zymatik.mc7plus.enc_table import PLUS_ENC
 from zymatik.mc7plus.opcodes import PlusOperator

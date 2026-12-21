@@ -12,7 +12,7 @@ holds ST counterparts of their functions (math, conversion, counters, timers, ed
 import sys, os, re, json, glob, subprocess, tempfile, collections
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-ZYM = os.environ.get('ZYMATIK', '/home/claude/zym/zymatik-master')
+ZYM = os.path.abspath(os.environ.get('ZYM_ROOT') or os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'third_party', 'zymatik'))
 sys.path.insert(0, ZYM)
 from zymatik.st.compiler import compile_source
 MC7RUN = os.path.join(ROOT, 'zig-out', 'bin', 'mc7run')

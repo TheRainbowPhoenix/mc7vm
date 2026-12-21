@@ -16,7 +16,7 @@ cert, key, der = (os.path.join(work, n) for n in ('cert.pem', 'key.pem', 'cert.d
 subprocess.run(['openssl', 'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-days', '1', '-subj', '/CN=127.0.0.1',
                 '-addext', 'subjectAltName=IP:127.0.0.1', '-keyout', key, '-out', cert], check=True, capture_output=True)
 subprocess.run(['openssl', 'x509', '-in', cert, '-outform', 'DER', '-out', der], check=True)
-env = dict(os.environ, ST2OMS_DB_BASE='10', PYTHONPATH=os.environ.get('ZYM_ROOT', '/home/claude/zym/zymatik-master'))
+env = dict(os.environ, ST2OMS_DB_BASE='10', PYTHONPATH=os.path.abspath(os.environ.get('ZYM_ROOT') or os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'third_party', 'zymatik')))
 station = os.path.join(work, 'station.oms')
 subprocess.run([sys.executable, os.path.join(root, 'tools', 'st2oms.py'), os.path.join(here, 'station.st'), station], check=True, env=env, capture_output=True)
 plcsim = os.path.join(root, 'tests', 'data', 'plcsim_db3.oms')
@@ -62,7 +62,7 @@ try:
     check('LID read entry_optim1 [2550,0x0c] = 67.67 (retain)', first(o, 'get %s 2550 0x0c' % DB3) == (True, 'real 67.67'))
     check('LID read entry_db_0_bool [2550,0x09] = FALSE', first(o, 'get %s 2550 0x09' % DB3) == (True, 'bool False'))
     check('LID read entry_bool_optim_1 [2550,0x16] = TRUE', first(o, 'get %s 2550 0x16' % DB3) == (True, 'bool True'))
-    check('Explore DB object (known delta: managed Explore of a mapped object fails on zOMSp)', first(o, 'explore %s' % DB3)[0], first(o, 'explore %s' % DB3)[1])
+    check('Explore DB object (known delta: the managed client rejects device-model Explore replies client-side, 0xa20109000836fff2; ZOMSP_TRACE=1 logs the reply)', first(o, 'explore %s' % DB3)[0], first(o, 'explore %s' % DB3)[1])
     print('writes:')
     rb = bytearray(blob(b4) or b'')
     full4 = [l for l in txt.splitlines() if l.startswith('blob %s 2550 4' % DB3)]

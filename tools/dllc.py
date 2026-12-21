@@ -3,7 +3,7 @@
 capture the record stream / operand blobs, optionally execute on the REAL interpreter.
 Block header declares every native slot area (the compiler bounds-checks slot numbers against it)."""
 import os, sys, struct
-ZYM = os.environ.get('ZYM_ROOT', '/home/claude/zym/zymatik-master')
+ZYM = os.path.abspath(os.environ.get('ZYM_ROOT') or os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'third_party', 'zymatik'))
 sys.path.insert(0, ZYM); sys.path.insert(0, os.path.join(ZYM, 'tools', 'x86_oracle'))
 os.environ.setdefault('ZYM_VPLC_DLL_BIN', '/mnt/user-data/uploads/Siemens_Simatic_PlcSim_Vplc1200_dll_ida.bin')
 from x86exec import Vplc

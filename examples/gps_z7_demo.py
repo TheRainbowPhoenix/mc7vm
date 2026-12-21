@@ -11,9 +11,10 @@
 import os, sys, json, struct, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, '..', 'python'))
-ZYM = os.environ.setdefault('ZYM_ROOT', '/home/claude/zym/zymatik-master')
+ZYM = os.environ.setdefault('ZYM_ROOT', os.path.abspath(os.environ.get('ZYM_ROOT') or os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'third_party', 'zymatik')))
 sys.path.insert(0, os.path.join(ZYM, 'tools', 'x86_oracle'))
 import mc7vm, block_runner
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'tools'))  # tools/utm_diff.py
 import utm_diff as U
 
 shm = sys.argv[1] if len(sys.argv) > 1 else '/tmp/s7_plc_shm'

@@ -37,7 +37,7 @@ def callee_table(ents):
 
 def grants(code):
     """{callee index: size} of every NADDR_INDEX_GRANT in the code (needs the zymatik disassembler)."""
-    zym = os.environ.get('ZYM_ROOT', '/home/claude/zym/zymatik-master'); sys.path.insert(0, zym)
+    zym = os.path.abspath(os.environ.get('ZYM_ROOT') or os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'third_party', 'zymatik')); sys.path.insert(0, zym)
     from zymatik.mc7plus.asm import disasm
     out = {}
     for s in disasm.decode_code(code):

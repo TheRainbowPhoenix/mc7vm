@@ -12,7 +12,7 @@ mc7vm and takes the branch in Python from the RLO the VM returns - exactly what 
 The %L frame persists between scans (it is the block's instance data = PLC statics).
 """
 import copy, sys, os
-ZYM = os.environ.get('ZYM_ROOT', '/home/claude/zym/zymatik-master')
+ZYM = os.path.abspath(os.environ.get('ZYM_ROOT') or os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'third_party', 'zymatik'))
 sys.path.insert(0, ZYM)
 from zymatik.mc7plus import ir
 from zymatik.mc7plus.ir import Condition

@@ -9,7 +9,7 @@ the x86-template corpus.
 import os, sys, json, struct, time, subprocess, argparse
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, '..', 'python')); sys.path.insert(0, HERE)
-os.environ.setdefault('ZYM_ROOT', '/home/claude/zym/zymatik-master')
+os.environ.setdefault('ZYM_ROOT', os.path.abspath(os.environ.get('ZYM_ROOT') or os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'third_party', 'zymatik')))
 import mc7vm, gps_pkg as G
 
 ap = argparse.ArgumentParser()

@@ -1,5 +1,6 @@
+import os
 import sys,struct
-ZYM='/home/claude/zym/zymatik-master'
+ZYM=os.path.abspath(os.environ.get('ZYM_ROOT') or os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'third_party', 'zymatik'))
 sys.path.insert(0,ZYM); sys.path.insert(0,ZYM+'/tools/x86_oracle')
 from x86exec import Vplc
 v=Vplc()

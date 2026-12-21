@@ -4,7 +4,7 @@ written independently in Python, the input plan, and instance-DB offsets from th
 import os, random, struct, sys
 
 def offsets(src):
-    sys.path.insert(0, os.environ.get('ZYM_ROOT', '/home/claude/zym/zymatik-master'))
+    sys.path.insert(0, os.path.abspath(os.environ.get('ZYM_ROOT') or os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'third_party', 'zymatik')))
     from zymatik.st import compiler
     units = {u.name: u for u in compiler.compile_file(src).units}
     def off(path):   # byte offset of Station.<a>.<b> in the instance DB

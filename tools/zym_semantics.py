@@ -2,7 +2,7 @@
 and compare instance variables with the expected values.  python3 tools/zym_semantics.py   (ZYM_ROOT = the zymatik checkout)"""
 import os, sys, subprocess, tempfile
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')
-ZYM = os.environ.get('ZYM_ROOT', '/home/claude/zym/zymatik-master')
+ZYM = os.path.abspath(os.environ.get('ZYM_ROOT') or os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'third_party', 'zymatik'))
 sys.path.insert(0, ZYM)
 from zymatik.st.compiler import compile_source
 S = os.path.join(ROOT, 'examples', 'gap_survey', 'semantics')

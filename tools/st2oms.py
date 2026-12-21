@@ -8,7 +8,7 @@
     CALL_INDEX i h ; NADDR_INDEX_GRANT{WRITE} size dbIdx hDB @PC.4 B#16#8B 0 ; CALL_EXECUTE ; CALL_FRAME_CLEAR.
   python3 tools/st2oms.py PROJECT.st OUT.oms        (needs the zymatik checkout: ZYM_ROOT)"""
 import os, re, sys, json, struct
-sys.path.insert(0, os.environ.get('ZYM_ROOT', '/home/claude/zym/zymatik-master'))
+sys.path.insert(0, os.path.abspath(os.environ.get('ZYM_ROOT') or os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'third_party', 'zymatik')))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from zymatik.st import compiler
 from zymatik.st.semantic import analyze_source

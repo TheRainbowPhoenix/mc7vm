@@ -4,9 +4,10 @@
 the DLL record interpreter follows the real jumps.  Record format = progs corpus (prog/code/const/stream/blobs/iv/vec).
 Usage: ZYM_VPLC_DLL_BIN=... python3 gen_gps_whole.py OUT.jsonl"""
 import os, sys, json, struct, copy
-ZYM = os.environ.get('ZYM_ROOT', '/home/claude/zym/zymatik-master')
+ZYM = os.path.abspath(os.environ.get('ZYM_ROOT') or os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'third_party', 'zymatik'))
 sys.path.insert(0, ZYM); sys.path.insert(0, os.path.join(ZYM, 'tools', 'x86_oracle'))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'tools'))  # tools/utm_diff.py
 import utm_diff as U
 from zymatik.mc7plus import ir
 from zymatik.mc7plus.asm import assemble_ir

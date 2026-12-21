@@ -13,7 +13,7 @@ the status the VM left (RLO; BR/OV/OS jump conditions are a Python-VM extension 
 Address specs for Call copies: ('L', off) ('I'|'Q'|'M', off) ('DB', db, off) ('DI', off).
 """
 import copy, json, os, sys
-ZYM = os.environ.get('ZYM_ROOT', '/home/claude/zym/zymatik-master')
+ZYM = os.path.abspath(os.environ.get('ZYM_ROOT') or os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'third_party', 'zymatik'))
 sys.path.insert(0, ZYM)
 from zymatik.mc7plus import ir
 from zymatik.mc7plus.ir import Condition

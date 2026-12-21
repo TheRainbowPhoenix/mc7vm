@@ -2,7 +2,7 @@
 Run from zymatik tools/x86_oracle:  python3 -I .../tools/diff_math.py [NORMALIZE SCALE POW_I]   (one op per run: the DLL keeps FPU
 control state between templates in the emulator, which degrades POW_I after SCALE runs)"""
 import sys, os, random, copy, struct, math
-sys.path.insert(0, '/home/claude/zym/zymatik-master/tools/x86_oracle'); sys.path.insert(0, '/home/claude/zym/zymatik-master')
+sys.path.insert(0, '/home/claude/zym/zymatik-master/tools/x86_oracle'); sys.path.insert(0, os.path.abspath(os.environ.get('ZYM_ROOT') or os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'third_party', 'zymatik')))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'python'))
 import prog_diff as P, mc7vm
 from zymatik.mc7plus.ir import *

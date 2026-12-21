@@ -11,6 +11,10 @@ fn nowNs() u64 {
     return osl.monoNs();
 }
 
+fn mapFile(path: [:0]const u8, len: usize) ![]u8 {
+    return osl.mapFile(path, len);
+}
+
 /// Execute one control-block request (include/mc7ctl.h).  Returns the result word.
 fn command(a: std.mem.Allocator, k: *mc7.ctl.Ctl, cmd: mc7.ctl.Cmd, cpu: *mc7.cpu.Cpu, flash: *mc7.store.Flash, flat: []u8, running: *bool, agg: *mc7.cpu.ScanStat) !i32 {
     switch (cmd) {
@@ -75,8 +79,7 @@ fn publish(k: *mc7.ctl.Ctl, cpu: *mc7.cpu.Cpu, rejected: u32, agg: *const mc7.cp
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const a = init.gpa;
-    var args = try std.process.Args.Iterator.initAllocator(init.minimal.args, a);
-    defer args.deinit();
+    var args = try std.process.Args.Iterator.initAllocator(init.minimal.args, std.heap.page_allocator);
     _ = args.next();
     var flash_dir: ?[]const u8 = null;
     var download: ?[]const u8 = null;
@@ -132,17 +135,14 @@ pub fn main(init: std.process.Init) !void {
 
     // shm (same layout/size as z7's storage.zig)
     const total = mc7.mem.z7.db_start + max_dbs * mc7.mem.z7.db_size;
-    const shm_mapping = try osl.Mapping.open(a, shm, total);
-    defer shm_mapping.deinit();
-    const flat = shm_mapping.bytes;
+    const shm_z = try a.dupeSentinel(u8, shm, 0);
+    defer a.free(shm_z);
+    const flat = try mapFile(shm_z, total);
     var ctl: ?*mc7.ctl.Ctl = null;
-    const ctl_mapping: ?osl.Mapping = if (ctl_path) |cp|
-        try osl.Mapping.open(a, cp, mc7.ctl.header_size + ctl_capacity)
-    else
-        null;
-    defer if (ctl_mapping) |mapping| mapping.deinit();
-    if (ctl_mapping) |mapping| {
-        const m = mapping.bytes;
+    if (ctl_path) |cp| {
+        const cz = try a.dupeSentinel(u8, cp, 0);
+        defer a.free(cz);
+        const m = try mapFile(cz, mc7.ctl.header_size + ctl_capacity);
         const k: *mc7.ctl.Ctl = @ptrCast(@alignCast(m.ptr));
         if (k.magic != mc7.ctl.magic or k.version != mc7.ctl.version) {
             @memset(m[0..mc7.ctl.header_size], 0);
@@ -203,7 +203,12 @@ pub fn main(init: std.process.Init) !void {
         } else if (n >= cycles) break;
         const period: u64 = if (cycle_us > 0) cycle_us else if (!running) 250 else 0; // STOP: poll the control block every 250 us
         if (period > 0) {
-            osl.sleepUntil(ts + period * 1000);
+            const next = ts + period * 1000;
+            const now = nowNs();
+            if (next > now) {
+                const d = next - now;
+                osl.sleepNs(d);
+            }
         }
     }
     const el = @as(f64, @floatFromInt(nowNs() - t0)) / 1e9;

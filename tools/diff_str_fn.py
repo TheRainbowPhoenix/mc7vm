@@ -1,7 +1,7 @@
 """STR_* (String; W=2 in the environment: WString) real vPLC 1200 DLL under unicorn vs mc7vm (Zig), random %L strings incl. invalid headers and out-of-range L / P.
   ZYM_VPLC_DLL_BIN=... python3 -I tools/diff_str_fn.py [LEN CONCAT ...]   (run from zymatik tools/x86_oracle)"""
 import sys, os, random
-sys.path.insert(0, '/home/claude/zym/zymatik-master/tools/x86_oracle'); sys.path.insert(0, '/home/claude/zym/zymatik-master')
+sys.path.insert(0, '/home/claude/zym/zymatik-master/tools/x86_oracle'); sys.path.insert(0, os.path.abspath(os.environ.get('ZYM_ROOT') or os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'third_party', 'zymatik')))
 sys.path.insert(0, '/home/claude/zig/mc7vm/python')
 import prog_diff as P
 from zymatik.mc7plus.ir import *

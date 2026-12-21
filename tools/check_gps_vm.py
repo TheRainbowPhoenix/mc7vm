@@ -2,8 +2,9 @@
 """Python VM vs the DLL for the WHOLE GPS->UTM program (tests/data/gps_whole_corpus.jsonl holds the DLL outputs, big-endian frames).
 Prints per-point bit-identity of every program member and the UTM results."""
 import os, sys, json, struct
-ZYM = os.environ.get('ZYM_ROOT', '/home/claude/zym/zymatik-master')
+ZYM = os.path.abspath(os.environ.get('ZYM_ROOT') or os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'third_party', 'zymatik'))
 sys.path.insert(0, ZYM); sys.path.insert(0, os.path.join(ZYM, 'tools', 'x86_oracle'))
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'tools'))  # tools/utm_diff.py
 import utm_diff as U
 from zymatik.vm.engine import PLC, Frame
 rec = json.loads(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'tests', 'data', 'gps_whole_corpus.jsonl')).read())

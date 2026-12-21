@@ -2,7 +2,7 @@
 """Reference decode of code blobs by the zymatik Python disassembler -> canonical text (for Zig tests).
 Usage: gen_decode_ref.py OUT.jsonl  (bins2 dir via BINS2, corpus jsonl via CORPUS)"""
 import os, sys, glob, json
-ZYM = os.environ.get('ZYM_ROOT', '/home/claude/zym/zymatik-master'); sys.path.insert(0, ZYM)
+ZYM = os.path.abspath(os.environ.get('ZYM_ROOT') or os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'third_party', 'zymatik')); sys.path.insert(0, ZYM)
 from zymatik.mc7plus.asm import disassemble_code
 from zymatik.mc7plus.asm.model import *
 from zymatik.mc7plus.opcodes import PlusOperator

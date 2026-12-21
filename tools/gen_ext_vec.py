@@ -1,9 +1,10 @@
+import os
 # -*- coding: ascii -*-
 """Execution vectors for the byte-backed bool EXTENSION ops (BBOOL family; the real DLL has no templates for them) on the reference
 bins B01 / RisingEdge / FallingEdge.  The expected window comes from a tiny independent model written from the Python VM's op semantics
 (zymatik/vm/engine.py: BBOOL = a byte, nonzero = true, written as 0/1), NOT from the DLL.  Usage: python3 gen_ext_vec.py BINS_DIR OUT.jsonl"""
 import sys, json, glob, random, struct
-sys.path.insert(0, '/home/claude/zym/zymatik-master')
+sys.path.insert(0, os.path.abspath(os.environ.get('ZYM_ROOT') or os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'third_party', 'zymatik')))
 from zymatik.mc7plus.asm import text, disasm
 
 def model(lines, w):

@@ -1,6 +1,6 @@
 """{LD,A,O,X}{N}_OK on Real / LReal: real vPLC 1200 DLL (unicorn) vs mc7vm.  Run from zymatik tools/x86_oracle with ZYM_VPLC_DLL_BIN set."""
 import sys, os, random, struct, math
-sys.path.insert(0, '/home/claude/zym/zymatik-master/tools/x86_oracle'); sys.path.insert(0, '/home/claude/zym/zymatik-master'); sys.path.insert(0, '/home/claude/zig/mc7vm/python')
+sys.path.insert(0, '/home/claude/zym/zymatik-master/tools/x86_oracle'); sys.path.insert(0, os.path.abspath(os.environ.get('ZYM_ROOT') or os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'third_party', 'zymatik'))); sys.path.insert(0, '/home/claude/zig/mc7vm/python')
 import prog_diff as P, copy, mc7vm
 from zymatik.mc7plus.ir import *
 from zymatik.mc7plus.asm import assemble_ir

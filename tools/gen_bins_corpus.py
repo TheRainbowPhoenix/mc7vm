@@ -3,7 +3,7 @@
 real x86 compile record streams + execution vectors on the real record interpreter (same schema as progs_corpus).
 Usage: ZYM_VPLC_DLL_BIN=... python3 gen_bins_corpus.py BINS2_DIR OUT.jsonl"""
 import os, sys, json, glob, random
-ZYM = os.environ.get('ZYM_ROOT', '/home/claude/zym/zymatik-master')
+ZYM = os.path.abspath(os.environ.get('ZYM_ROOT') or os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'third_party', 'zymatik'))
 sys.path.insert(0, ZYM); sys.path.insert(0, os.path.join(ZYM, 'tools', 'x86_oracle'))
 import importlib.util
 _sp = importlib.util.spec_from_file_location('gen_ops_corpus', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'gen_ops_corpus.py'))

@@ -11,14 +11,14 @@ fn nowNs() u64 {
 }
 
 fn sleepUntil(ns: u64) void {
-    mc7.os.sleepUntil(ns);
+    const now = nowNs();
+    if (ns > now) mc7.os.sleepNs(ns - now);
 }
 
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const a = init.gpa;
-    var args = try std.process.Args.Iterator.initAllocator(init.minimal.args, a);
-    defer args.deinit();
+    var args = try std.process.Args.Iterator.initAllocator(init.minimal.args, std.heap.page_allocator);
     _ = args.next();
     var pkg: ?[]const u8 = null;
     var shm: []const u8 = "s7_plc_shm";
@@ -54,9 +54,11 @@ pub fn main(init: std.process.Init) !void {
     defer prog.deinit();
 
     const total = mc7.mem.z7.db_start + max_dbs * mc7.mem.z7.db_size;
-    const mapping = try mc7.os.Mapping.open(a, shm, total);
-    defer mapping.deinit();
-    const flat = mapping.bytes;
+    const shm_z = try a.alloc(u8, shm.len + 1);
+    defer a.free(shm_z);
+    @memcpy(shm_z[0..shm.len], shm);
+    shm_z[shm.len] = 0;
+    const flat: []u8 = try mc7.os.mapFile(shm_z[0..shm.len :0], total);
 
     const cycle_ns: u64 = @as(u64, cycle_override orelse prog.cycle_us) * 1000;
     std.debug.print("mc7plc: {s}  backend={s}  shm={s} ({d} KiB, {d} DBs)  cycle={d} us\n", .{ prog.parsed.value.name, @tagName(kind), shm, total / 1024, max_dbs, cycle_ns / 1000 });

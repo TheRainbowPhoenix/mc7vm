@@ -8,8 +8,7 @@ const mc7 = @import("mc7vm");
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const a = init.gpa;
-    var args = try std.process.Args.Iterator.initAllocator(init.minimal.args, a);
-    defer args.deinit();
+    var args = try std.process.Args.Iterator.initAllocator(init.minimal.args, std.heap.page_allocator);
     _ = args.next();
     var kind: mc7.backend.Kind = .x64;
     var const_path: ?[]const u8 = null;
