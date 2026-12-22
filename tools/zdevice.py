@@ -144,14 +144,15 @@ def extract(files, keep_secrets=False):
     return {'format': 'zomsp-device-2', 'objects': order(objs), 'bases': {}, 'live': {}}
 
 def order(objs):
-    """parents before children; objects whose parent is not in the tree come first"""
+    """parents before children; objects whose parent is not in the tree come first.  Children go by RID, except where 'seq' gives
+    the order: a class of the dictionary (rid 10000) must list its attributes first, then its relations"""
     by = {o['rid']: o for o in objs}; done = set(); out = []
     def visit(o, depth=0):
         if o['rid'] in done or depth > 32: return
         if o['parent'] in by and o['parent'] != o['rid']: visit(by[o['parent']], depth + 1)
         if o['rid'] in done: return
         done.add(o['rid']); out.append(o)
-    for o in sorted(objs, key=lambda o: o['rid']): visit(o)
+    for o in sorted(objs, key=lambda o: (o.get('seq', 0), o['rid'])): visit(o)
     return out
 
 # ---------------------------------------------------------------------------------------------------------------- identity

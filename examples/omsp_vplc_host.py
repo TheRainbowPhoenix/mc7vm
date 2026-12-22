@@ -27,7 +27,7 @@ python3 examples/omsp_vplc_host.py --payload A.oms [--payload B.oms] --cert C --
 import argparse, ctypes, glob, json, mmap, os, signal, struct, subprocess, sys, tempfile, threading, time
 here = os.path.dirname(os.path.abspath(__file__)); root = os.path.abspath(os.path.join(here, '..'))
 sys.path.insert(0, os.path.join(root, 'tools'))
-import omsstore, omsdbtype as T, zdevice as Z, omsval as V
+import omsstore, omsdbtype as T, zdevice as Z, omsval as V, omspdict
 
 ap = argparse.ArgumentParser()
 ap.add_argument('--payload', action='append', default=[])
@@ -290,9 +290,13 @@ if device_json is not None:
     if args.payload:   # our program replaces the device's program objects
         payload = b''.join(open(p, 'rb').read() for p in args.payload)
         device_json['objects'] = [o for o in device_json['objects'] if not program_rid(Z.num(o['rid']))]
-        cls = {}
+        # type descriptions parented under 0x219 (TypeInfoContainer) are class 511 (AX.Simatic.OMS.Commons.ClassType.TypeInfo) on
+        # a real PLC, not whatever class_of_rid()'s instance|class heuristic guesses from their rid; serving the wrong class there
+        # makes a managed client's deep Explore of 0x219 fail (ClassNotFound) once it reaches one of these objects [D: ClassType.cs]
+        cls = {rid: 511 for rid, fl, raw in Z.store_objects(payload) if program_parent(rid) == 0x219}
         for rid, fl, raw in Z.store_objects(payload):
             for o in Z.json_object(Z.store_to_wire(raw, cls.get(rid)), program_parent(rid)): device_json['objects'].append(o)
+    omspdict.apply(device_json)      # rid 10000: the classes a client SDK needs before it can decode anything below ASRoot
     image = Z.compile_image(device_json)
     json.dump({k: v for k, v in live.items()}, open(os.path.join(work, 'device.live.json'), 'w'))
 objs = zdev_objects(image)
@@ -398,10 +402,18 @@ def c_live_write(user, rid, aid, path, plen, val, ln):
     v = bytes(val[:ln]); req, _ = r_svlq(v, 2) if v[1] == 8 else r_vlq(v, 2)
     cmd = {1: 5, 3: 4}.get(req)            # OperatingStateREQ 1 STOP, 3 RUN [D: hwld]
     if cmd is None: return NOT_FOUND
+    if cmd == 4 and changes and threading.current_thread() is not threading.main_thread():      # start the program just loaded, not the old one
+        applied.clear(); flush[0] = True; applied.wait(10)
     print('OperatingStateREQ %d -> %s: %d' % (req, 'STOP' if cmd == 5 else 'RUN', br.vplc_bridge_post(b, cmd, None, 0, 3000)), flush=True)
     return 0
 cb_live_read, cb_live_write = READ(c_live_read), WRITE(c_live_write)
-changes = []
+def nested_program(pobject):
+    """program objects inside a wire PObject: {rid: store object}, each with its own children"""
+    objs_in = Z.json_object(pobject, 0); wanted = {o['rid'] for o in objs_in if program_rid(o['rid'])}
+    dev = {'objects': objs_in}; par = {o['rid']: o['parent'] for o in objs_in}
+    return {r: Z.wire_to_store(Z.subtree_wire(dev, r)) for r in wanted if par[r] not in wanted}
+
+changes = []; flush = [False]; applied = threading.Event()
 HOOK = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_uint8, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t)
 def c_hook(user, kind, rid, parent, cls, aid, data, ln):
     changes.append((kind, rid, parent, cls, ctypes.string_at(data, ln) if ln else b'', time.monotonic()))
@@ -592,17 +604,31 @@ try:
             print('power cycle: stop %d warm %d run %d' % (br.vplc_bridge_post(b, 5, None, 0, 3000), br.vplc_bridge_post(b, 7, None, 0, 5000), br.vplc_bridge_post(b, 4, None, 0, 3000)), flush=True)
         if br.vplc_bridge_uploads(b) != uploads:
             uploads = br.vplc_bridge_uploads(b); print('program download over OMSp #%d: result %d' % (uploads, br.vplc_bridge_last_result(b)), flush=True)
-        if changes and time.monotonic() - changes[-1][5] > 0.3:     # a TIA download / configuration settled
+        if changes and (flush[0] or time.monotonic() - changes[-1][5] > 0.3):     # a TIA download / configuration settled
             batch, changes[:] = list(changes), []
-            new = {r: Z.wire_to_store(d) for k, r, par, c, d, t in batch if k == 2 and program_rid(r) and d}
+            new = {}; full = False
+            for k, r, par, c, d, t in batch:
+                if k != 2 or not d: continue
+                if program_rid(r): new[r] = Z.wire_to_store(d); continue
+                # AX SwLoader sends a full load as one PLCProgram (3) with SWEvents and every block inside, the types inside
+                # ConfiguredTypes (0x219): take the program objects out of it [T: SwLoader 3.9.2]
+                inner = nested_program(d)
+                if r == 3 and inner: full = True
+                new.update(inner)
+            if full:        # a new PLCProgram replaces the old program: blocks it does not carry are gone
+                for r in [r for r in program if r not in new and r >> 24 not in (0x90, 0x91, 0x92)]:
+                    program.pop(r); srv.dll.zomsp_device_delete(srv.handle, r)
             for k, r, *_ in batch:
                 if k == 3: program.pop(r, None)
             if new:
                 program.update(new); payload = b''.join(new[r] for r in sorted(new, key=lambda r: (0 if r >> 24 in (0x90, 0x92) else 1, r)))
-                print('TIA download: %d program objects -> CPU, result %d' % (len(new), br.vplc_bridge_post(b, 3, payload, len(payload), 10000)), flush=True)
+                bad = br.vplc_bridge_post(b, 3, payload, len(payload), 10000)
+                print('program download: %d objects -> CPU, %d code blocks REJECTED%s' % (len(new), bad,
+                      ' (encrypted for the reported CPU type? the VM runs plain MC7+ only)' if bad > 0 else ''), flush=True)
                 with host.lock: host.rebuild(b''.join(program[r] for r in sorted(program, key=lambda r: (0 if r >> 24 in (0x90, 0x92) else 1, r))))
             need = -srv.dll.zomsp_device_export(srv.handle, None, 0); buf = ctypes.create_string_buffer(need)
             if srv.dll.zomsp_device_export(srv.handle, buf, need) == need: open(saved, 'wb').write(buf.raw); print('device tree saved (%d changes)' % len(batch), flush=True)
+        if flush[0]: flush[0] = False; applied.set()
         if alarms: poll_alarms()
         if args.inputs: host.mem[I0] = 0x01; host.mem[I0 + 64:I0 + 66] = struct.pack('>h', 13824)
         time.sleep(0.02)

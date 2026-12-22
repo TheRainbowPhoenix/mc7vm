@@ -15,6 +15,7 @@ class Tls : ITLSVerificationCallback {
 
 static class P {
   static string E(Error e) => $"0x{(ulong)e.CompleteCode:x16}{(e.Succeeded ? "" : " FAILED")}";
+  static string Bits(object o) => string.Join(",", o.GetType().GetProperties().Where(p => p.GetIndexParameters().Length == 0).Select(p => $"{p.GetValue(o):x}"));
   static uint U(string s) => s.StartsWith("0x") ? Convert.ToUInt32(s[2..], 16) : uint.Parse(s);
   static string Show(Value v) {
     var t = v.ValType; string s = t.ToString();
@@ -29,7 +30,12 @@ static class P {
     { ulong x = 0; if (v.GetValue(ref x).Succeeded) return $"u64 {x}"; }
     { uint x = 0; if (v.GetValue(ref x).Succeeded) return $"u32 {x}"; }
     { string x = null; if (v.GetValue(ref x).Succeeded) return $"string '{x}'"; }
-    return "type " + s;
+    { Rid x = default; if (v.GetValue(ref x).Succeeded) return $"rid {x.RID}"; }
+    { Aid x = default; if (v.GetValue(ref x).Succeeded) return $"aid {x.AID}"; }
+    { Bitset32 x = default; if (v.GetValue(ref x).Succeeded) return $"bs32 {Bits(x)}"; }
+    { Bitset64 x = default; if (v.GetValue(ref x).Succeeded) return $"bs64 {Bits(x)}"; }
+    { Bitset16 x = default; if (v.GetValue(ref x).Succeeded) return $"bs16 {Bits(x)}"; }
+    return $"vt {t.CompleteVT:x}";
   }
   static int Main(string[] a) {
     string host = a[0], certPath = a[1]; var cmds = a.Skip(2).ToArray();
@@ -89,6 +95,45 @@ static class P {
           case "access": {
             Value v = null; r = s.GetVariableRemote(s.ServerSessionRID, new Aid(1842), ref v, ref req);
             uint lvl = 0; if (r.Succeeded) v.GetValue(ref lvl); Console.WriteLine($"access -> {E(r)} level={lvl}"); break; }
+          case "axstop": case "axrun": {   // AX OnlineSessionBase.SetValueRemote(CpuExecUnit, OperatingStateReq): request flags 0x36
+            r = s.SetVariableRemote(new Rid(52), new Aid(2167), new Value(c[0] == "axstop" ? 1 : 3), (byte)1, ref req);
+            Console.WriteLine($"{cmds[i]} -> {E(r)}"); break; }
+          case "refl": { foreach (var m in typeof(ClientSession).GetMethods()) if (m.Name.StartsWith("Explore") || m.Name.StartsWith("SetVariableRemote")) Console.WriteLine(m); foreach (var t in typeof(ClientSession).Assembly.GetTypes()) if (t.Name.EndsWith("ExploreCBHandler")) Console.WriteLine(t.FullName + " :: " + t.GetMethod("Invoke")); foreach (var v in Enum.GetValues(typeof(ExploreOptions))) Console.WriteLine($"{v}={(int)v}"); r = default; break; }
+          case "tree": {   // tree RID [max]: the SDK's local object tree (metamodel included), no request sent
+            Siemens.Automation.OMSPlus.Managed.Object top = null; r = root.GetObjectFromID(U(c[1]), ref top);
+            if (r.Failed) { r = s.GetObjectFromID(U(c[1]), ref top); Console.WriteLine($"  via session {E(r)} sessionNs={s.NamespaceID}"); }
+            { Class k = null; Console.WriteLine($"  GetClassFromID {E(s.GetClassFromID(U(c[1]), ref k))}"); }
+            Console.WriteLine($"{cmds[i]} -> {E(r)}"); if (r.Failed) break;
+            int left = c.Length > 2 ? int.Parse(c[2]) : 100000;
+            void Dump(Siemens.Automation.OMSPlus.Managed.Object o, int depth) {
+              if (left-- <= 0) return;
+              string at = "";
+              if (depth >= 0) { var vi = new Iterator(); vi.InitVariableTypeIterator(o.ClassObject);
+                for (; vi.CurrentVariableType != null; vi.Next()) { var vt = vi.CurrentVariableType; if (vt.AID.AID == 0) continue; var v = new Value(); if (o.GetVariable(vt.AID, v).Failed) continue; at += $" {vt.AID.AID}={Show(v)}"; } }
+              Console.WriteLine($"TREE {new string(' ', depth)}{o.RID.RID} cls={o.ClassObject.RID.RID} par={o.Parent?.RID.RID} fl={o.Flags:x}{at}");
+              var it = new Iterator(); it.InitForEachChildIterator(o);
+              for (; it.CurrentObject != null; it.Next()) Dump(it.CurrentObject, depth + 1);
+            }
+            Dump(top, 0); break; }
+          case "assoc": {   // assoc CLASS_A CLASS_B: which link / composition the client's dictionary has between two classes
+            Class ka = null, kb = null; uint ns = c.Length > 3 ? U(c[3]) : 0; r = s.GetClassFromID(U(c[1]), ns, ref ka); if (!r.Failed) r = s.GetClassFromID(U(c[2]), ns, ref kb); if (r.Failed) { Console.WriteLine($"{cmds[i]} -> {E(r)}"); break; }
+            Console.WriteLine($"ASSOC to={ka.GetAssociationTo(kb)?.RID.RID} comp={ka.GetCompositionTo(kb)?.RID.RID}");
+            var ai = new Iterator(); ai.InitAssociationIterator(ka); for (; ai.CurrentAssociation != null; ai.Next()) { var e = ai.CurrentAssociation; Console.WriteLine($"ASSOC   {e.RID.RID} {e.Name} opp={e.OppositeEnd?.RID.RID}"); }
+            break; }
+          case "race": {   // SwLoader full load: explore 0x219 (trimmed, deep), continuation explores it again while StopPlc writes
+            int n = c.Length > 1 ? int.Parse(c[1]) : 20; Error last = default;
+            for (int k = 0; k < n; k++) {
+              var second = System.Threading.Tasks.Task.Run(() => {
+                Siemens.Automation.OMSPlus.Managed.Object[] l = null; int q = -1; var e1 = s.Explore(new Rid(0x219), new Aid(0), true, (Filter[])null, new uint[] { 233, 410, 529, 1502 }, ref l, ref q);
+                Siemens.Automation.OMSPlus.Managed.Object[] l2 = null; int q2 = -1; var e2 = s.Explore(new Rid(0x219), new Aid(0), false, (Filter[])null, new uint[0], ref l2, ref q2);
+                return $"{E(e1)} {E(e2)}"; });
+              System.Threading.Thread.Sleep(k % 10);
+              int q3 = -1; last = s.SetVariableRemote(new Rid(52), new Aid(2167), new Value(k % 2 == 0 ? 1 : 3), (byte)1, ref q3);
+              var other = second.Result;
+              if (last.Failed || other.Contains("FAIL")) { Console.WriteLine($"race {k}: write {E(last)} explores {other}"); break; }
+              if (k == n - 1) Console.WriteLine($"race ok x{n}: {other}");
+            }
+            r = last; Console.WriteLine($"{cmds[i]} -> {E(r)}"); break; }
           case "setu32": case "setu8": case "setdint": case "setu16": {    // typed writes: OperatingStateREQ (UDInt / DInt), USInt, UInt
             var path = c.Skip(2).Take(c.Length - 3).Select(U).ToArray(); string val = c[^1];
             Value v = c[0] switch { "setu32" => new Value(uint.Parse(val)), "setu8" => new Value(byte.Parse(val)), "setu16" => new Value(ushort.Parse(val)), _ => new Value(int.Parse(val)) };
