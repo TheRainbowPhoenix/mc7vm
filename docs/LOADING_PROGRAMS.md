@@ -45,8 +45,34 @@ Why `--cpu 1500V`: SwLoader encrypts code for the CPU type the PLC reports. For 
 
 - `6ES7 585-0AA00-0AB0` is a nominal number that matches SwLoader's rule for the family (`6ES7 58x`), not an orderable one. `--cpu "6ES7 ..."` sets any other.
 - Without `--cpu` the identity in `device.json` is used unchanged. Your file is never modified.
+- Bundled device trees live in `devices/`; pass one by bare name, e.g. `--device sld-1517h-166`
+  (the 166-object S7-1500 tree sld reads during a full download). `--device <name>` resolves to
+  `devices/<name>.json`.
 - `--flash DIR` keeps the program across restarts. A saved tree also keeps its identity, so `--cpu` is ignored there: start with an empty directory.
 - A full load replaces the whole program. Blocks of the previous one are removed.
+
+## 3. Encrypted code (key store) and encryption at rest
+
+AX SwLoader delivers code for a hardware-CPU identity as class-0x712 AES-256-CTR envelopes, and
+PLCSIM keeps code encrypted in its store. The vPLC decrypts an envelope at install using a key
+you supply:
+
+```
+export ZOMSP_KEY_STORE=keys.json          # {"<keyid-hex-16>": "<key-hex-64>"}
+python examples/omsp_vplc_host.py --cert cert.pem --key key.pem --device sld-1517h-166 \
+       --flash plc --payload encrypted.oms
+```
+
+- The key is yours (your own codec). An unknown key id is logged `NOT decrypted (KeyNotFound)` and
+  the block is rejected, exactly as a real PLC rejects a block it cannot decrypt.
+- `mc7cpu.log` lists each envelope: `0x712 envelope <keyid>: decrypted N -> M bytes`.
+- **Encrypted at rest:** with `--flash DIR` the store keeps the envelope encrypted on disk
+  (`SIMATIC.S7S/OMSSTORE/.../<rid>` still begins with the `ef be ad de` magic). On the next boot
+  the vPLC reloads from flash and decrypts at compile, so it runs **only if the key store is still
+  present** — boot without `ZOMSP_KEY_STORE` and the blocks are rejected.
+- This is independent of the reported identity: a 6ES7 517 / 214 / 512 tree all run the same
+  encrypted payload once its key is in the store, so `--cpu 1500V` (section 2) and the key store
+  are two separate ways to get code accepted.
 
 ## Windows
 

@@ -22,7 +22,7 @@ fixed RIDs, also inside a DLTransaction) change the device tree; program objects
 CPU, and the tree is saved to <flash>/device.zdev, which a reboot loads.
 
 python3 examples/omsp_vplc_host.py --payload A.oms [--payload B.oms] --cert C --key K [--port 102] [--ready FILE] [--seconds S]
-                                   [--inputs] [--flash DIR] [--device D.json|D.zdev]   SIGUSR1 = power cycle (stop, warm restart, run; not on Windows)
+                                   [--inputs] [--flash DIR] [--device D.json|.zdev|bundled-name]   SIGUSR1 = power cycle (stop, warm restart, run; not on Windows)
                                    [--cpu 1500V] [--z7 Z7_REPO] [--tls-library LIBSSL]     (docs/LOADING_PROGRAMS.md)
 """
 import argparse, atexit, ctypes, glob, json, mmap, os, signal, struct, subprocess, sys, tempfile, threading, time
@@ -42,7 +42,7 @@ ap.add_argument('--password', help='protection: modern TLS password (ZOMSP zomsp
 ap.add_argument('--user', help='UAC user name for --password (zomsp_user_password)')
 ap.add_argument('--cycle-us', type=int, default=0, help='fixed OB cycle period in us (0: free running)')
 ap.add_argument('--alarms', help='alarm table JSON [{"id", "name", "bit": "M10.0", "text"}]: bit edges -> DAI events (subsystem 8)')
-ap.add_argument('--device', help='device description: zdevice JSON or compiled .zdev (default: minimal tree)')
+ap.add_argument('--device', help='device description: a path (JSON or compiled .zdev) or a bundled name from devices/ (e.g. sld-1517h-166). Default: minimal tree')
 ap.add_argument('--cpu', help='CPU identity to report: 1500V (virtual CPU: AX SwLoader sends it plain MC7+ code), or an article number "6ES7 xxx-xxxxx-xxxx". Default: the device\'s own')
 ap.add_argument('--tls-library', help='libssl to load (default: $ZOMSP_TLS_LIBRARY, else the system one / the one Python ships on Windows)')
 args = ap.parse_args()
@@ -295,6 +295,10 @@ def wire_subtree(objs, rid):
 work = os.path.abspath(args.flash) if args.flash else tempfile.mkdtemp(prefix='omsp_vplc_')
 os.makedirs(work, exist_ok=True)
 saved = os.path.join(work, 'device.zdev')
+if args.device and not os.path.exists(args.device):   # a bare name resolves to a bundled device in devices/
+    for cand in (args.device + '.json', os.path.join(root, 'devices', args.device), os.path.join(root, 'devices', args.device + '.json')):
+        if os.path.exists(cand): args.device = cand; break
+    else: raise SystemExit('device not found: %s (bundled: %s)' % (args.device, ', '.join(sorted(f[:-5] for f in os.listdir(os.path.join(root, 'devices')) if f.endswith('.json')))))
 if args.device and args.device.endswith('.zdev'): device_json, image = None, open(args.device, 'rb').read()
 else: device_json, image = (json.load(open(args.device)) if args.device else minimal_device()), None
 if os.path.exists(saved) and not args.payload:   # reboot: the tree as the last download / configuration left it
