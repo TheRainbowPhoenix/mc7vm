@@ -1,2 +1,8 @@
 .zig-cache
 patches_old
+s7_plc_shm
+RESUME.md
+third_party
+out/
+Release
+obj/

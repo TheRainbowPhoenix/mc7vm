@@ -246,7 +246,12 @@ pub fn decodeAll(a: std.mem.Allocator, d: []const u8) Error![]Object {
                 },
                 0xa2 => depth -|= 1,
                 0xaf => {
-                    _ = try r.byte();
+                    // end-of-object marker: <u8 n> <n bytes>. The vPLC always writes n=0, but the field is a
+                    // real length-prefixed trailing block: apax hwld fills it with a per-object digest (seen:
+                    // n=0x20, a 32-byte hash) [P]. Same field in both writers; skip exactly n bytes, not n==0.
+                    const n = try r.byte();
+                    if (r.o + n > d.len) return error.Truncated;
+                    r.o += n;
                     if (depth == 0) break;
                     depth -= 1;
                 },

@@ -117,6 +117,8 @@ def main(src, outp):
     for i, p in enumerate(progs):
         ob_ents.append((3, num[p], ident(p)))
     alarm_map = {}
+    from zymatik.plf import offsetinfo as OI
+    oi = OI.Builder(signatures=sigs, udts=getattr(model, 'udts', None))     # member tables (OffsetInfo type descriptions) for the instance DBs
     for i, p in enumerate(progs):
         dbn = int(os.environ.get("ST2OMS_DB_BASE", "1")) + i; size = units[p].block.instance_frame_size   # instance DB number (default DB1)
         sm = 0x5650_4c43_0000_0000 | dbn                          # 'VPLC' + DB number: StructureModified -> identity
@@ -134,9 +136,14 @@ def main(src, outp):
                  b'\xa3' + A.vlq(0x1e35) + b'\x00\x10' + struct.pack('>Q', sm)]
         if rr: attrs.append(A.a_blob(0x7f00, b''.join(struct.pack('>II', o, l) for o, l in rr)))
         out += A.obj(A.rid('DB', dbn), attrs)
+        if p not in lad_ident:   # the DB's description_rid (0x92000000 | n) now exists: members by LID instead of a dangling RID
+            oi.next_sub = 0x91800000 + 0x100 * dbn     # sub types stay clear of the small RIDs (0x91000001 ..) a PLCSIM / TIA type store uses
+            tobj = oi.description(0x92000000 | dbn, units[p].block, size)
+            out += b''.join(o for _r, o in oi.objects) + tobj; oi.objects.clear()
         if p not in lad_ident:   # Program_Alarm keys as mc7cpu reports them (byte offset of the instance in the z7 image)
             alarm_map.update({'%s.%s' % (p, ap): 327680 + 65536 * dbn + off for ap, off in alarm_instances(p, units, sigs)})
         print('  PROGRAM %-10s FB%d  instance DB%d %4d B  retain ranges %s' % (p, num[p], dbn, size, rr))
+    if oi.skipped: print('  members without a type-description entry (no layout known): %s' % '; '.join(oi.skipped))
     lines.append('RET TRUE')
     ob = assemble_text('\n'.join(lines) + '\n')
     out = A.obj(A.rid('OB', 123), [A.a_str(A.A_NAME, b'defaultEntryFunction'), A.a_u16(A.A_NUM, 123), A.a_blob(A.A_CODE, bytes(ob.code)),

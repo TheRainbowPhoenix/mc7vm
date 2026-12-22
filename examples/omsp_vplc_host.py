@@ -40,7 +40,7 @@ ap.add_argument('--flash', help='flash directory (kept across runs: power cycles
 ap.add_argument('--frame', type=int, default=1 << 16, help='fixed length of the program upload object 2000/42')
 ap.add_argument('--password', help='protection: modern TLS password (ZOMSP zomsp_password); with --user also a UAC account')
 ap.add_argument('--user', help='UAC user name for --password (zomsp_user_password)')
-ap.add_argument('--cycle-us', type=int, default=0, help='fixed OB cycle period in us (0: free running)')
+ap.add_argument('--cycle-us', type=int, default=1000, help='fixed OB cycle period in us (0: free running flat out, pins a full core - a real CPU\'s scan is bounded by a configured minimum cycle time, not by nothing; default 1000 = 1 ms, a realistic small-CPU minimum cycle time)')
 ap.add_argument('--alarms', help='alarm table JSON [{"id", "name", "bit": "M10.0", "text"}]: bit edges -> DAI events (subsystem 8)')
 ap.add_argument('--device', help='device description: a path (JSON or compiled .zdev) or a bundled name from devices/ (e.g. sld-1517h-166). Default: minimal tree')
 ap.add_argument('--cpu', help='CPU identity to report: 1500V (virtual CPU: AX SwLoader sends it plain MC7+ code), or an article number "6ES7 xxx-xxxxx-xxxx". Default: the device\'s own')
@@ -124,10 +124,14 @@ class Host:
             if rid >> 16 != 0x8a0e or 0x9f4 not in A: continue
             vi = dict(A[0x9f4][2][2]); desc = vi[1][2] if 1 in vi else 0
             optimized = desc != 0 and vi[3][2] == b''
+            std = False
             try: tree = T.tree(None, desc) if optimized else {}
             except KeyError: tree = {}
+            if desc and not optimized and not tree:   # a standard (instance) DB with a member table from zymatik (st2oms): members by LID over the classic blob
+                try: tree = T.tree(None, desc); std = bool(tree)
+                except KeyError: tree = {}
             self.dbs[rid] = dict(rid=rid, number=A[0x9d9][2], name=A[0xe9][2], desc=desc, classic=bytes(vi[3][2]), retain=bytes(vi[4][2]),
-                                 volatile=bytes(vi[5][2]), stamp=vi[6][2] if isinstance(vi.get(6, (0, 0, None))[2], int) else 0, tree=tree,
+                                 volatile=bytes(vi[5][2]), stamp=vi[6][2] if isinstance(vi.get(6, (0, 0, None))[2], int) else 0, tree=tree, std=std,
                                  leaves=T.flatten(None, desc) if optimized and tree else [])
 
     # -- views on the z7 shm ----------------------------------------------------------------------------------------------------------
@@ -175,7 +179,7 @@ class Host:
         def system(k):
             if k == 1: return b'\x00\x04' + vlq64(d['desc'])
             if k == 6: return b'\x00\x05' + vlq64(d['stamp'])
-            if d['tree']:
+            if d['tree'] and not d['std']:
                 r, v = (d['retain'], d['volatile']) if initial else self.opt_blobs(d, view)
                 return e_blob({3: b'', 4: r, 5: v}[k])
             return e_blob({3: d['classic'] if initial else bytes(view[:len(d['classic'])]), 4: b'', 5: b''}[k])
@@ -231,8 +235,8 @@ class Host:
         if path[0] in (3, 4, 5) and len(path) == 1:
             if val[1] != 0x14: return NOT_FOUND
             _, o = r_vlq(val, 2); ln, o = r_vlq(val, o); data = bytes(val[o:o + ln])
-            if path[0] == 3 and not d['tree']: view[:min(ln, len(d['classic']))] = data[:len(d['classic'])]; return 0
-            if path[0] in (4, 5) and d['tree']:
+            if path[0] == 3 and (not d['tree'] or d['std']): view[:min(ln, len(d['classic']))] = data[:len(d['classic'])]; return 0
+            if path[0] in (4, 5) and d['tree'] and not d['std']:
                 sec = 'retain' if path[0] == 4 else 'volatile'
                 for m in d['leaves']:
                     if m['section'] != sec: continue
@@ -441,6 +445,23 @@ def nested_program(pobject):
     return {r: Z.wire_to_store(Z.subtree_wire(dev, r)) for r in wanted if par[r] not in wanted}
 
 changes = []; flush = [False]; applied = threading.Event()
+# TIA/AX application sequences 3/4/5 (create type descriptions / create blocks / delete blocks) land in `changes` through the
+# device hook below exactly as they always have (sequencer or not); what z7's `zomsp_sequences` hook adds is a real verdict at
+# EndSequence instead of the blind accept this host gave before [z7 src/zomsp/zomsp.h: "phase: 0 begin, 1 end, 2 cancel on
+# disconnect. Nonzero status rejects begin/end"]. On phase 1 (end) we ask the main loop (below) to flush right now instead of
+# waiting out its usual 300 ms settle debounce, and wait for the real mc7cpu result of that flush before answering the client,
+# so "download accepted" over OMSp means what mc7cpu's own compiler decided, not a rubber stamp.
+seq_lock = threading.Lock(); seq_waiters = {}; seq_next = [0]; last_bad = [0]
+def request_flush_verdict(timeout=5.0):
+    """ask the main loop to flush `changes` now (if any) and return the CPU's rejected-block count, or None on timeout"""
+    ev = threading.Event(); box = {}
+    with seq_lock:
+        sid = seq_next[0]; seq_next[0] += 1
+        seq_waiters[sid] = (ev, box)
+    flush[0] = True
+    got = ev.wait(timeout)
+    with seq_lock: seq_waiters.pop(sid, None)
+    return box.get('bad') if got else None
 HOOK = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_uint8, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t)
 def c_hook(user, kind, rid, parent, cls, aid, data, ln):
     changes.append((kind, rid, parent, cls, ctypes.string_at(data, ln) if ln else b'', time.monotonic()))
@@ -456,8 +477,8 @@ class TisMemory:
         d = next((x for x in host.dbs.values() if x['number'] == op['db']), None)
         if d is None: return None, None
         view = host.db_view(d)
-        if op['range'] == 0: return d, (None if d['tree'] else bytes(view[:len(d['classic'])]))
-        if not d['tree']: return d, None
+        if op['range'] == 0: return d, (None if d['tree'] and not d['std'] else bytes(view[:len(d['classic'])]))
+        if not d['tree'] or d['std']: return d, None
         r, v = host.opt_blobs(d, view)
         return d, (r if op['range'] == 1 else v)
     def read(self, op, n):
@@ -501,7 +522,7 @@ cb_tis = TIS(c_tis)
 srv.dll.zomsp_tis_hook.argtypes = [ctypes.c_void_p, TIS, ctypes.c_void_p]
 lib.check(srv.dll.zomsp_tis_hook(srv.handle, cb_tis, None))
 for d in host.dbs.values():
-    print('  DB%-3d %-26s rid %#x  %s, %d top-level members' % (d['number'], d['name'], d['rid'], 'optimized' if d['tree'] else 'standard %d B' % len(d['classic']), len(d['tree'])), flush=True)
+    print('  DB%-3d %-26s rid %#x  %s, %d top-level members' % (d['number'], d['name'], d['rid'], 'optimized' if d['tree'] and not d['std'] else 'standard %d B' % len(d['classic']) + (' + member table' if d['std'] else ''), len(d['tree'])), flush=True)
 srv.dll.zomsp_provider.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, READ, WRITE, ctypes.c_void_p]
 lib.check(srv.dll.zomsp_provider(srv.handle, 80, 84, cb_read, cb_write, None))
 lib.check(srv.dll.zomsp_provider(srv.handle, 0x8a0e0000, 0x8a0effff, cb_read, cb_write, None))
@@ -512,6 +533,21 @@ ACT = ctypes.CFUNCTYPE(ctypes.c_uint64, ctypes.c_void_p, ctypes.c_void_p, ctypes
 cb_act = ACT(lambda *a: 0)       # TIA DLTransaction: accept; its objects reach the device tree / CPU through the device hook
 srv.dll.zomsp_activation.argtypes = [ctypes.c_void_p, ACT, ctypes.c_void_p]; lib.check(srv.dll.zomsp_activation(srv.handle, cb_act, None))
 srv.dll.zomsp_transactions.argtypes = [ctypes.c_void_p, ctypes.c_uint8]; lib.check(srv.dll.zomsp_transactions(srv.handle, 1))          # program download over OMSp (our stack)
+# AX/TIA application sequences (3 create type descriptions, 4 create blocks, 5 delete blocks) carry the real program download;
+# without this hook z7 accepted EndSequence blind the moment a device model existed [z7 wire.zig: "... takes the objects
+# directly (TIA download into the vPLC)"]. Wire it to a real verdict: at phase 1 (end) force the pending device-tree changes
+# to flush now and block for mc7cpu's actual compile result, so the client is told the truth about whether its download
+# compiled, not just that zOMSp accepted the bytes.
+SEQ = ctypes.CFUNCTYPE(ctypes.c_uint64, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint8, ctypes.c_uint8, ctypes.c_uint32, ctypes.c_uint8)
+def c_seq(user, call, kind, phase, parameter_rid, abort):
+    if phase != 1 or abort or kind not in (3, 4, 5): return 0               # begin, or disconnect-cancel: nothing to verify yet
+    bad = request_flush_verdict()
+    if bad is None:
+        print('end sequence: no verdict from the CPU within 5s, rejecting the download to be safe', flush=True); return NOT_FOUND
+    if bad: print('end sequence: CPU rejected %d block(s); telling the client the download failed' % bad, flush=True)
+    return NOT_FOUND if bad else 0
+cb_seq = SEQ(c_seq)
+srv.dll.zomsp_sequences.argtypes = [ctypes.c_void_p, SEQ, ctypes.c_void_p]; lib.check(srv.dll.zomsp_sequences(srv.handle, cb_seq, None))
 if args.password:   # protection: until a client legitimates, zOMSp answers application requests with an access error
     pw = args.password.encode()
     if args.user:
@@ -635,7 +671,7 @@ try:
             uploads = br.vplc_bridge_uploads(b); print('program download over OMSp #%d: result %d' % (uploads, br.vplc_bridge_last_result(b)), flush=True)
         if changes and (flush[0] or time.monotonic() - changes[-1][5] > 0.3):     # a TIA download / configuration settled
             batch, changes[:] = list(changes), []
-            new = {}; full = False
+            new = {}; full = False; bad = 0
             for k, r, par, c, d, t in batch:
                 if k != 2 or not d: continue
                 if program_rid(r): new[r] = Z.wire_to_store(d); continue
@@ -658,7 +694,11 @@ try:
                 with host.lock: host.rebuild(b''.join(program[r] for r in sorted(program, key=lambda r: (0 if r >> 24 in (0x90, 0x92) else 1, r))))
             need = -srv.dll.zomsp_device_export(srv.handle, None, 0); buf = ctypes.create_string_buffer(need)
             if srv.dll.zomsp_device_export(srv.handle, buf, need) == need: open(saved, 'wb').write(buf.raw); print('device tree saved (%d changes)' % len(batch), flush=True)
-        if flush[0]: flush[0] = False; applied.set()
+            last_bad[0] = bad
+        if flush[0]:                                                       # also wakes any EndSequence waiting on this flush (see above)
+            flush[0] = False; applied.set()
+            with seq_lock:
+                for _sid, (_ev, _box) in list(seq_waiters.items()): _box['bad'] = last_bad[0]; _ev.set()
         if alarms: poll_alarms()
         if args.inputs: host.mem[I0] = 0x01; host.mem[I0 + 64:I0 + 66] = struct.pack('>h', 13824)
         time.sleep(0.02)

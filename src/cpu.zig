@@ -27,27 +27,61 @@ extern "c" fn fopen(path: [*:0]const u8, mode: [*:0]const u8) ?*anyopaque;
 extern "c" fn fread(ptr: [*]u8, size: usize, n: usize, f: *anyopaque) usize;
 extern "c" fn fclose(f: *anyopaque) c_int;
 
-/// Decrypt a class-0x712 EncryptionData envelope: AES-256-CTR (zero counter) with the key
-/// named by the envelope's first key id, from the ZOMSP_KEY_STORE JSON file {"<keyid-hex>": "<key-hex>"}.
-/// Returns the decrypted section-0 body (plaintext MC7+ for our envelopes). Errors leave the caller
-/// with the original envelope (the block then compiles-rejects, like an unknown key on a real PLC).
-/// Framing [D: PLCSIM_STORE_FORMAT 6.1]: header = 4-byte magic + 6 * u32 (total, ver, n_sub, algo, flags, 0)
-/// = 28 bytes; then n_sub key entries { u64 key_id LE | u32 kind | u32 0 }, then u32 body_len + body.
+/// Decrypt a class-0x712 EncryptionData envelope. Errors leave the caller with the original envelope
+/// (the block then compiles-rejects, like an unknown key on a real PLC).
+///
+/// Framing [P: PLCSIM_STORE_FORMAT 6.1, confirmed byte-exact against a real apax hwld `Code` attribute]:
+///   section 0 (header): magic(4) | total(u32) | ver=1(u32) | n_sub(u32) | security_level(u32) | flags(u32) | 0(u32)
+///                        | n_sub * CsiKeyId{ id(u64 LE) | flags(u32) | flags_internal(u32) } | body_len(u32) | body
+///   section k>0:        magic(4) | index(u32) | len(u32) | body         (repeats while len > 0)
+///   terminator:         magic(4) | index(u32) | 0(u32)
+/// `total` covers exactly section 0 (magic included); the next section's magic sits at offset `total`.
+///
+/// The "n_sub key entries" are `CsiKeyId` records [D: Siemens.Simatic.HwConfiguration.Basics.CsiInterop,
+/// CsiKeyId.cs: `{ ulong id; uint flags; uint flags_internal; }`, 16 bytes, matching this table exactly],
+/// not a flat list of equally-usable content keys: a real `EncKey` [D: EncKey.cs] carries both a
+/// `PublicKeyID` and a `SymmetricKeyID` (plus `SecurityLevel`, default 50 = 0x32 — which is what the
+/// "security_level" field above actually is, not a cipher-algorithm selector as earlier guessed). Only
+/// one of the n_sub ids names the symmetric content key the vPLC's ZOMSP_KEY_STORE can hold; the other
+/// is a public/asymmetric key reference this project does not have and does not attempt to unwrap (that
+/// would mean defeating real PKI-based protection, which is out of bounds here). Which `flags` bit value
+/// marks "this is the symmetric one" is not established from first-hand evidence (CsiKeyId.cs declares
+/// the two fields but not the bit layout) [I], so rather than guess that mapping, every n_sub id is tried
+/// in turn against the key store and the first one found there is used — exactly as a legitimate holder
+/// of the real symmetric key (who has only that one id, not the public one) would present it.
+///
+/// Only section 0's body is MC7+ code: the trailing sections (seen: 32 B, 18 B, then a zero-length
+/// terminator) are structurally validated here for byte-exactness but are not fed to the decoder — they
+/// are the object's other per-block fields (its own attributes already cover WorkingMemorySize etc.),
+/// not a continuation of the code stream (confirmed by trying the concatenation: the result never
+/// decodes as valid MC7+, whereas treating section 0 alone as the code is what every previously-verified
+/// real-shape capture in this project did).
 fn decryptEnvelope(a: std.mem.Allocator, env: []const u8) ![]u8 {
     if (env.len < 4 + 24 + 16) return error.BadEnvelope;
     const total = std.mem.readInt(u32, env[4..8], .little);
     const ver = std.mem.readInt(u32, env[8..12], .little);
     const nsub = std.mem.readInt(u32, env[12..16], .little);
-    const algo = std.mem.readInt(u32, env[16..20], .little);
+    const security_level = std.mem.readInt(u32, env[16..20], .little);
     if (ver != 1 or nsub == 0 or nsub > 8 or total > env.len) return error.BadEnvelope;
-    if (algo != 0x32) return error.BadAlgorithm; // 0x32 = AES-256-CTR (our codec; PLCSIM's own cipher stays closed)
-    const kt = 4 + 24; // key table follows the 28-byte header
-    const key_id = std.mem.readInt(u64, env[kt..][0..8], .little); // entry 0: { u64 key_id | u32 kind | u32 0 }
+    if (security_level != 0x32) return error.BadAlgorithm; // 0x32 = 50, EncKey.SecurityLevel's own default
+    const kt = 4 + 24; // key table (CsiKeyId entries) follows the 28-byte header
     const q = kt + 16 * nsub;
     if (q + 4 > env.len) return error.BadEnvelope;
     const blen = std.mem.readInt(u32, env[q..][0..4], .little);
     if (q + 4 + blen > env.len) return error.BadEnvelope;
     const body = env[q + 4 ..][0..blen];
+
+    // Structural check only (not decoded as code): every trailing section, in order, down to the
+    // zero-length terminator. A malformed/unterminated tail is rejected rather than silently ignored.
+    var so: usize = total;
+    while (so < env.len) {
+        if (so + 12 > env.len or !std.mem.eql(u8, env[so..][0..4], &.{ 0xef, 0xbe, 0xad, 0xde })) return error.BadEnvelope;
+        const len = std.mem.readInt(u32, env[so + 8 ..][0..4], .little);
+        so += 12;
+        if (len == 0) break; // terminator
+        if (so + len > env.len) return error.BadEnvelope;
+        so += len;
+    }
 
     const path = std.c.getenv("ZOMSP_KEY_STORE") orelse return error.NoKeyStore;
     const p = std.mem.sliceTo(path, 0);
@@ -66,15 +100,24 @@ fn decryptEnvelope(a: std.mem.Allocator, env: []const u8) ![]u8 {
         .object => |o| o,
         else => return error.NoKeyStore,
     });
-    var kid_buf: [16]u8 = undefined;
-    const kid_hex = std.fmt.bufPrint(&kid_buf, "{x:0>16}", .{key_id}) catch return error.BadKey;
-    const entry = obj.get(kid_hex) orelse return error.KeyNotFound;
-    const key_hex = switch (entry) {
-        .string => |s| s,
-        else => return error.BadKey,
-    };
+    // Try every CsiKeyId in the table (not just entry 0): whichever one the key store actually holds
+    // is, by construction, the symmetric content key (see the doc comment above).
     var key: [32]u8 = undefined;
-    _ = std.fmt.hexToBytes(&key, key_hex) catch return error.BadKey;
+    var found = false;
+    for (0..nsub) |i| {
+        const id = std.mem.readInt(u64, env[kt + 16 * i ..][0..8], .little);
+        var kid_buf: [16]u8 = undefined;
+        const kid_hex = std.fmt.bufPrint(&kid_buf, "{x:0>16}", .{id}) catch continue;
+        const entry = obj.get(kid_hex) orelse continue;
+        const key_hex = switch (entry) {
+            .string => |s| s,
+            else => continue,
+        };
+        _ = std.fmt.hexToBytes(&key, key_hex) catch continue;
+        found = true;
+        break;
+    }
+    if (!found) return error.KeyNotFound;
 
     const aes = std.crypto.core.aes.Aes256.initEnc(key);
     const out = try a.alloc(u8, body.len);
@@ -527,6 +570,7 @@ pub const Cpu = struct {
                 defer compile.callees = null;
                 b.module = backend.Module.load(c.a, c.backend_kind, b.code, b.consts) catch blk: {
                     rejected += 1;
+                    std.debug.print("mc7cpu: compile reject {s}#{d}: status code={d} detail={d}, code_len={d}\n", .{ @tagName(b.kind), b.number, backend.last_reject.code, backend.last_reject.detail, b.code.len });
                     c.note(0x8000 | @as(u16, backend.last_reject.code), b.kind, b.number); // MC7+ compile error (status in the low byte)
                     break :blk null;
                 };

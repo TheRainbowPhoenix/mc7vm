@@ -3,9 +3,8 @@
 **Toolchain: Zig 0.17.1 exactly** (pinned in `build.zig.zon` via `minimum_zig_version`; the code uses the 0.17 `std.Io`,
 unmanaged-container and `@Int` APIs and will not build on older compilers).
 
-    zig build            # mc7run, mc7plc, mc7cpu + the mc7vm C ABI shared library
+    zig build            # mc7run CLI (zig-out/bin) + libmc7vm.so (C ABI)
     zig build test       # decoder, compiler, interpreter, native backend vs DLL corpus
-    python tests/ci_smoke.py  # run installed binaries, including the native JIT
 
 ## What this is
 
@@ -72,8 +71,9 @@ they need the zymatik repo, unicorn and the DLL image).
 
 ### Windows
 `zig build -Dtarget=x86_64-windows` produces mc7run.exe, mc7cpu.exe, mc7plc.exe and mc7vm.dll (python/mc7vm.py finds the DLL in
-zig-out/bin). Platform code is in `src/os.zig` and `src/host.zig`. The x64 JIT generates Microsoft x64 code on Windows (args in rcx / rdx, 32-byte shadow
-space); the same generator is exercised on Linux through backend kind `x64_win64` (capi kind 3). The Win64 code path is exercised on Linux, and the Linux/Windows CI smoke test checks that the native JIT actually runs on each host.
+zig-out/bin). Platform code is in `src/os.zig`. The x64 JIT generates Microsoft x64 code on Windows (args in rcx / rdx, 32-byte shadow
+space); the same generator is exercised on Linux through backend kind `x64_win64` (capi kind 3). The Windows binaries are
+cross-built and the Win64 code path is tested on Linux; they have not been run on a Windows machine here.
 
 ### Known gaps (honest list)
 
@@ -344,3 +344,8 @@ mc7cpu --flash vplc_flash --shm s7_plc_shm --max-dbs 64 --ctl ctl.shm          #
 python3 examples/zomsp_ctl_e2e.py                                               # zOMSp upload -> control block -> mc7cpu -> z7 (S7comm)
 ```
 zOMSp side: `bridge/vplc_bridge.c` (C ABI, `vplc_bridge_attach(zomsp_ctx, rid, aid, length)`); direct-call alternative: `mc7cpu_*`.
+
+## zymatik bundled (third_party/zymatik)
+The tools and examples use `third_party/zymatik` (the zymatik these results were made with) unless `ZYM_ROOT` points elsewhere.
+An older zymatik rejects the station's FB4 (`download: result 1 (rejected blocks)`, 470 / 482 mismatches); with the bundled one
+`python3 examples/station_test.py` gives 482 scans, 0 mismatches, and rebuilds `tests/data/station.oms` byte for byte.

@@ -282,7 +282,8 @@ def store_objects(data):
             elif t == 0xa4: r.vlq(); r.take(4)
             elif t == 0xa1: r.vlq(); r.take(4); r.byte(); depth += 1
             elif t == 0xa2: depth = max(0, depth - 1)
-            elif t == 0xaf: r.byte(); break
+            elif t == 0xaf:
+                n = r.byte(); r.take(n); break   # <u8 n> <n bytes>: vPLC writes n=0, apax hwld fills it with a per-object digest [P]
             elif t in (0xab, 0xac):
                 while True:
                     n = int.from_bytes(r.take(2), 'big')
@@ -306,7 +307,7 @@ def store_to_wire(raw, cls=None):
             c = r.vlq(); i = r.u32(); f = r.byte(); depth += 1
             out += b'\xa1' + i.to_bytes(4, 'big') + V.vlq(c) + V.vlq(f) + b'\x00'
         elif t == 0xa2: depth -= 1; out += b'\xa2'
-        elif t == 0xaf: r.byte(); break
+        elif t == 0xaf: n = r.byte(); r.take(n); break
         elif t in (0xab, 0xac):
             while True:
                 n = int.from_bytes(r.take(2), 'big')

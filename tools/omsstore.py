@@ -22,12 +22,15 @@ def table_end(d, at):
     return p
 
 def objects(d):
-    """A file holds 1..n objects: a6 <u32 class RID> <u8 flags> { a3 <vlq aid> <value> | a4 <vlq aid> <u32 target> }* [af <u8>]
-    (the end marker af is absent when another object follows)."""
+    """A file holds 1..n objects: a6 <u32 class RID> <u8 flags> { a3 <vlq aid> <value> | a4 <vlq aid> <u32 target> }* af <u8 n> <n bytes>
+    (the end marker af is absent when another object follows). The vPLC always writes n=0 (no trailing bytes), but the
+    field is a real length-prefixed block: apax hwld fills it with a per-object digest (seen: n=0x20, a 32-byte hash) [P].
+    This is the same field in both writers, just non-zero in hwld's; skip exactly n bytes rather than assuming n==0."""
     r = R(d); out = []
     while r.o < len(d) and any(d[r.o:]):
         t0 = r.byte(); rid = None
-        if t0 == 0xaf: r.byte(); continue   # trailing end marker of the enclosing object
+        if t0 == 0xaf:                      # trailing end marker of the enclosing object
+            n = r.byte(); r.o += n; continue
         if t0 == 0xa6: cls = r.u32()
         elif t0 == 0xa1: cls = r.vlq(); rid = r.u32()   # second header variant (seen inside Rack_0): <vlq class> <u32 id>; layout inferred
         else: raise ValueError('object tag %02x at %d' % (t0, r.o - 1))
@@ -38,7 +41,8 @@ def objects(d):
             r.o += 1
             if t == 0xa3: a = r.vlq(); at.append((a, value(r)))
             elif t == 0xa4: a = r.vlq(); rf.append((a, r.u32()))
-            elif t == 0xaf: r.byte(); break
+            elif t == 0xaf:
+                n = r.byte(); r.o += n; break   # end marker + its (possibly nonzero) trailing digest
             elif t == 0xa2: break   # end of a nested (a1) object
             elif t == 0xab:          # packed member table of a type description (see omsdbtype.py)
                 r.o = table_end(d, r.o - 1)
