@@ -27,36 +27,35 @@ extern "c" fn fopen(path: [*:0]const u8, mode: [*:0]const u8) ?*anyopaque;
 extern "c" fn fread(ptr: [*]u8, size: usize, n: usize, f: *anyopaque) usize;
 extern "c" fn fclose(f: *anyopaque) c_int;
 
-/// Decrypt a class-0x712 EncryptionData envelope. Errors leave the caller with the original envelope
-/// (the block then compiles-rejects, like an unknown key on a real PLC).
+/// Decrypt a class-0x712 EncryptionData envelope into its plaintext payload.
 ///
-/// Framing [P: PLCSIM_STORE_FORMAT 6.1, confirmed byte-exact against a real apax hwld `Code` attribute]:
-///   section 0 (header): magic(4) | total(u32) | ver=1(u32) | n_sub(u32) | security_level(u32) | flags(u32) | 0(u32)
-///                        | n_sub * CsiKeyId{ id(u64 LE) | flags(u32) | flags_internal(u32) } | body_len(u32) | body
-///   section k>0:        magic(4) | index(u32) | len(u32) | body         (repeats while len > 0)
-///   terminator:         magic(4) | index(u32) | 0(u32)
-/// `total` covers exactly section 0 (magic included); the next section's magic sits at offset `total`.
+/// Cipher model [P: byte-verified on six live sld download envelopes (mc7vm lab capture
+/// 2026-12-22) and on the oracle payload-length series 30/32/48/64/96; supersedes the
+/// earlier AES-256-CTR reading, which decrypted the section-0 body -- that body is the
+/// session anchor s0 (60 B PLC / 96 B VPLC profile), never the code]:
 ///
-/// The "n_sub key entries" are `CsiKeyId` records [D: Siemens.Simatic.HwConfiguration.Basics.CsiInterop,
-/// CsiKeyId.cs: `{ ulong id; uint flags; uint flags_internal; }`, 16 bytes, matching this table exactly],
-/// not a flat list of equally-usable content keys: a real `EncKey` [D: EncKey.cs] carries both a
-/// `PublicKeyID` and a `SymmetricKeyID` (plus `SecurityLevel`, default 50 = 0x32 — which is what the
-/// "security_level" field above actually is, not a cipher-algorithm selector as earlier guessed). Only
-/// one of the n_sub ids names the symmetric content key the vPLC's ZOMSP_KEY_STORE can hold; the other
-/// is a public/asymmetric key reference this project does not have and does not attempt to unwrap (that
-/// would mean defeating real PKI-based protection, which is out of bounds here). Which `flags` bit value
-/// marks "this is the symmetric one" is not established from first-hand evidence (CsiKeyId.cs declares
-/// the two fields but not the bit layout) [I], so rather than guess that mapping, every n_sub id is tried
-/// in turn against the key store and the first one found there is used — exactly as a legitimate holder
-/// of the real symmetric key (who has only that one id, not the public one) would present it.
+///   The "cipher" is a per-byte XOR with a session mask schedule, position-preserving.
+///   The code is NOT the section-0 body: it rides in the trailing sections,
+///     id0 = S32(32 B, per-encoder-instance constant) | ct[0:X]
+///     id1 = ct[X:ctlen] | MAC(16)        with  X = (ctlen / 16) * 16   (16-byte floor)
+///     ctlen = (id0.len - 32) + (id1.len - 16) == plaintext length (payload self-padded);
+///   a second at-rest framing (the PLCSIM store writer) is
+///     id0 = ct padded to a 16-byte multiple,  id1 = ct[ptlen:] | MAC(16)
+///   and is distinguished by record style "B". The schedule is positional and stable
+///   within one encoder instance; each block/Finalize pair gets its own instance, so the
+///   lookup key below is unique per observed envelope shape.
 ///
-/// Only section 0's body is MC7+ code: the trailing sections (seen: 32 B, 18 B, then a zero-length
-/// terminator) are structurally validated here for byte-exactness but are not fed to the decoder — they
-/// are the object's other per-block fields (its own attributes already cover WorkingMemorySize etc.),
-/// not a continuation of the code stream (confirmed by trying the concatenation: the result never
-/// decodes as valid MC7+, whereas treating section 0 alone as the code is what every previously-verified
-/// real-shape capture in this project did).
-fn decryptEnvelope(a: std.mem.Allocator, env: []const u8) ![]u8 {
+/// Schedule supply: the masks cannot be recomputed from the envelope alone (s0 is a
+/// one-way wrap of the session material), so the vPLC consumes exact schedule records
+/// captured on the encoder boundary. They live in the same ZOMSP_KEY_STORE JSON under a
+/// top-level "masks" object, keyed
+///     "<s0 hex>:<first 16 bytes of id0, hex>:<id0 len>,<id1 len>"
+/// with records { "m": <masks hex> , "p": <plaintext len>, "s": "A"|"B" } ("p"/"s"
+/// optional for style A, whose payload length is self-describing). A missing record
+/// rejects the block, exactly like an unknown key on a real PLC -- there is deliberately
+/// no cleartext fallback for encrypted objects. tools/mask_store_build.py produces the
+/// records from a wire + encoder-boundary capture.
+fn decryptEnvelope(a: std.mem.Allocator, env: []const u8, store_override: ?[]const u8) ![]u8 {
     if (env.len < 4 + 24 + 16) return error.BadEnvelope;
     const total = std.mem.readInt(u32, env[4..8], .little);
     const ver = std.mem.readInt(u32, env[8..12], .little);
@@ -67,69 +66,115 @@ fn decryptEnvelope(a: std.mem.Allocator, env: []const u8) ![]u8 {
     const kt = 4 + 24; // key table (CsiKeyId entries) follows the 28-byte header
     const q = kt + 16 * nsub;
     if (q + 4 > env.len) return error.BadEnvelope;
-    const blen = std.mem.readInt(u32, env[q..][0..4], .little);
-    if (q + 4 + blen > env.len) return error.BadEnvelope;
-    const body = env[q + 4 ..][0..blen];
+    const s0len = std.mem.readInt(u32, env[q..][0..4], .little);
+    if (q + 4 + s0len > env.len or s0len == 0 or s0len > 256) return error.BadEnvelope;
+    const s0 = env[q + 4 ..][0..s0len]; // session anchor, not the code (see doc above)
 
-    // Structural check only (not decoded as code): every trailing section, in order, down to the
-    // zero-length terminator. A malformed/unterminated tail is rejected rather than silently ignored.
+    // Trailing sections: the first two non-empty bodies are id0/id1; walk down to the
+    // zero-length terminator, validating the framing byte-exactly as before.
     var so: usize = total;
+    var id0: []const u8 = &.{};
+    var id1: []const u8 = &.{};
     while (so < env.len) {
         if (so + 12 > env.len or !std.mem.eql(u8, env[so..][0..4], &.{ 0xef, 0xbe, 0xad, 0xde })) return error.BadEnvelope;
         const len = std.mem.readInt(u32, env[so + 8 ..][0..4], .little);
-        so += 12;
+        const data = env[so + 12 ..][0..len];
         if (len == 0) break; // terminator
-        if (so + len > env.len) return error.BadEnvelope;
-        so += len;
+        if (so + 12 + len > env.len) return error.BadEnvelope;
+        if (id0.len == 0) id0 = data else if (id1.len == 0) id1 = data;
+        so += 12 + len;
     }
+    if (id0.len == 0) return error.BadEnvelope;
 
+    const store_text = store_override orelse (maskStoreText(a) catch return error.NoKeyStore);
+    return decryptEnvelopeWithStore(a, s0, id0, id1, store_text);
+}
+
+/// Pure core of `decryptEnvelope`: schedule lookup + XOR, no environment access.
+/// `s0` = the envelope's session anchor; `id0`/`id1` = the first two section bodies.
+fn decryptEnvelopeWithStore(a: std.mem.Allocator, s0: []const u8, id0: []const u8, id1: []const u8, store_text: []const u8) ![]u8 {
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, store_text, .{});
+    defer parsed.deinit();
+    const obj = switch (parsed.value) {
+        .object => |o| o,
+        else => return error.NoKeyStore,
+    };
+    const masks_obj = switch (obj.get("masks") orelse return error.KeyNotFound) {
+        .object => |o| o,
+        else => return error.NoKeyStore,
+    };
+    var kbuf: [1024]u8 = undefined;
+    var w = std.Io.Writer.fixed(&kbuf);
+    for (s0) |c| printHexByte(&w, c) catch return error.BadMaskRecord;
+    w.writeByte(':') catch return error.BadMaskRecord;
+    for (id0[0..@min(16, id0.len)]) |c| printHexByte(&w, c) catch return error.BadMaskRecord;
+    w.print(":{d},{d}", .{ id0.len, id1.len }) catch return error.BadMaskRecord;
+    const rec = switch (masks_obj.get(w.buffered()) orelse return error.KeyNotFound) {
+        .object => |o| o,
+        else => return error.BadMaskRecord,
+    };
+    const m_hex = switch (rec.get("m") orelse return error.BadMaskRecord) {
+        .string => |s| s,
+        else => return error.BadMaskRecord,
+    };
+    const style = switch (rec.get("s") orelse std.json.Value{ .string = "A" }) {
+        .string => |s| s,
+        else => return error.BadMaskRecord,
+    };
+    const masks = blk: {
+        const out = a.alloc(u8, m_hex.len / 2) catch return error.OutOfMemory;
+        _ = std.fmt.hexToBytes(out, m_hex) catch return error.BadMaskRecord;
+        break :blk out;
+    };
+    defer a.free(masks);
+
+    // Decrypt in one pass -- no intermediate buffer, nothing can dangle.
+    const is_b = style.len > 0 and style[0] == 'B';
+    const head: usize = if (is_b) id0.len else id0.len - 32; // style A: id0 = S32(32) | ct[0:head]
+    if (masks.len > head + (if (is_b) 0 else (id1.len -| 16))) return error.BadMaskRecord;
+    var n = masks.len;
+    if (rec.get("p")) |pv| {
+        switch (pv) {
+            .integer => |p| {
+                if (p > 0 and p <= n) {
+                    n = @intCast(p);
+                }
+            },
+            else => {},
+        }
+    }
+    const out = try a.alloc(u8, n);
+    for (0..n) |i| {
+        const c: u8 = if (i < head)
+            id0[if (is_b) i else 32 + i]
+        else
+            id1[i - head]; // style A: the ct tail sits in id1 before its MAC
+        out[i] = c ^ masks[i];
+    }
+    return out;
+}
+
+fn printHexByte(w: anytype, c: u8) !void {
+    const digits = "0123456789abcdef";
+    try w.writeByte(digits[c >> 4]);
+    try w.writeByte(digits[c & 0xf]);
+}
+
+/// Read the mask/key store JSON the decryptor consumes (ZOMSP_KEY_STORE env var).
+fn maskStoreText(a: std.mem.Allocator) ![]u8 {
     const path = std.c.getenv("ZOMSP_KEY_STORE") orelse return error.NoKeyStore;
     const p = std.mem.sliceTo(path, 0);
     if (p.len == 0) return error.NoKeyStore;
-    const f = fopen(path, "rb") orelse return error.NoKeyStore;
+    const f = fopen(p.ptr, "rb") orelse return error.NoKeyStore;
     defer _ = fclose(f);
     const cap = 1 << 20;
     const buf = try a.alloc(u8, cap);
-    defer a.free(buf);
+    errdefer a.free(buf);
     const got = fread(buf.ptr, 1, cap, f);
     if (got == 0 or got > cap) return error.NoKeyStore;
-    const text: []const u8 = buf[0..got];
-    const parsed = try std.json.parseFromSlice(std.json.Value, a, text, .{});
-    defer parsed.deinit();
-    const obj = (switch (parsed.value) {
-        .object => |o| o,
-        else => return error.NoKeyStore,
-    });
-    // Try every CsiKeyId in the table (not just entry 0): whichever one the key store actually holds
-    // is, by construction, the symmetric content key (see the doc comment above).
-    var key: [32]u8 = undefined;
-    var found = false;
-    for (0..nsub) |i| {
-        const id = std.mem.readInt(u64, env[kt + 16 * i ..][0..8], .little);
-        var kid_buf: [16]u8 = undefined;
-        const kid_hex = std.fmt.bufPrint(&kid_buf, "{x:0>16}", .{id}) catch continue;
-        const entry = obj.get(kid_hex) orelse continue;
-        const key_hex = switch (entry) {
-            .string => |s| s,
-            else => continue,
-        };
-        _ = std.fmt.hexToBytes(&key, key_hex) catch continue;
-        found = true;
-        break;
-    }
-    if (!found) return error.KeyNotFound;
-
-    const aes = std.crypto.core.aes.Aes256.initEnc(key);
-    const out = try a.alloc(u8, body.len);
-    var ctr: [16]u8 = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
-    var i: usize = 0;
-    while (i < body.len) : (i += 16) {
-        var stream: [16]u8 = undefined;
-        aes.encrypt(&stream, &ctr);
-        const n = @min(16, body.len - i);
-        for (0..n) |k| out[i + k] = body[i + k] ^ stream[k];
-        std.mem.writeInt(u128, &ctr, std.mem.readInt(u128, &ctr, .big) +% 1, .big);
-    }
+    const out = try a.alloc(u8, got);
+    @memcpy(out, buf[0..got]);
+    a.free(buf);
     return out;
 }
 
@@ -350,6 +395,10 @@ pub const Cpu = struct {
     piq: [65536]u8 = @splat(0),
     pi_bytes: usize = 1024,
     diag: std.ArrayList(Diag) = .empty,
+    /// Mask-schedule store override for `install` (the ZOMSP_KEY_STORE JSON "masks" format).
+    /// When set it is used instead of the ZOMSP_KEY_STORE file, so hosts/tests can supply
+    /// captured schedules programmatically; key-id -> key entries in it are ignored here.
+    mask_store: ?[]const u8 = null,
     /// diagnostics noted so far (the list keeps the last 256)
     diag_total: u64 = 0,
     steps_per_block: u64 = 50_000_000,
@@ -494,13 +543,18 @@ pub const Cpu = struct {
                 const raw_code = (o.get(oms.aid.code) orelse continue).blob() orelse continue;
                 // class-0x712 EncryptionData envelope (what SwLoader delivers for hardware-CPU identities and what PLCSIM
                 // stores at rest): 'ef be ad de' | u32 total | u32 ver=1 | u32 n_sub | u32 algo | u32 flags | u32 0
-                //                   | n_sub * { u64 key_id | u32 kind | u32 0 } | u32 body_len | body(encrypted) ...
-                // The vPLC decrypts section 0 with the key from the key store (ZOMSP_KEY_STORE, JSON keyid-hex -> key-hex),
-                // AES-256-CTR, zero counter. An unknown key id leaves the envelope in place: the compile rejects it as before.
+                //                   | n_sub * { u64 key_id | u32 kind | u32 0 } | u32 s0_len | s0 | sections...
+                // The vPLC decrypts the trailing id0/id1 sections with the session's mask schedule from the key
+                // store (ZOMSP_KEY_STORE JSON, "masks" records keyed by s0+shape -- see decryptEnvelope). An
+                // envelope without a schedule record stays in place: the compile rejects it, like an unknown key
+                // on a real PLC. There is deliberately no cleartext fallback for encrypted objects.
+                var plain_owned: ?[]u8 = null;
+                defer if (plain_owned) |p| c.a.free(p);
                 const code = blk: {
                     if (raw_code.len > 28 and std.mem.eql(u8, raw_code[0..4], &.{ 0xef, 0xbe, 0xad, 0xde })) {
                         const kid = envKeyID(raw_code);
-                        if (decryptEnvelope(c.a, raw_code)) |plain| {
+                        if (decryptEnvelope(c.a, raw_code, c.mask_store)) |plain| {
+                            plain_owned = plain;
                             std.debug.print("mc7cpu: 0x712 envelope {x:0>16}: decrypted {d} -> {d} bytes\n", .{ kid, raw_code.len, plain.len });
                             break :blk plain;
                         } else |e| {

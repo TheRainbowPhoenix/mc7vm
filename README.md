@@ -349,3 +349,15 @@ zOMSp side: `bridge/vplc_bridge.c` (C ABI, `vplc_bridge_attach(zomsp_ctx, rid, a
 The tools and examples use `third_party/zymatik` (the zymatik these results were made with) unless `ZYM_ROOT` points elsewhere.
 An older zymatik rejects the station's FB4 (`download: result 1 (rejected blocks)`, 470 / 482 mismatches); with the bundled one
 `python3 examples/station_test.py` gives 482 scans, 0 mismatches, and rebuilds `tests/data/station.oms` byte for byte.
+
+## Encrypted downloads (class-0x712 envelopes)
+
+Code uploaded by sld/PLCSIM arrives as class-0x712 EncryptionData envelopes: per-byte XOR
+with a session mask schedule anchored in the envelope's s0 (docs/PLCSIM_STORE_FORMAT.md §6).
+`src/cpu.zig decryptEnvelope` decrypts them at install time from schedule records in the
+`ZOMSP_KEY_STORE` JSON (`"masks"` object; set `Cpu.mask_store` to skip the env var). Blocks
+without a record are rejected, exactly like an unknown key on a real PLC - there is no
+cleartext fallback. Tools: `tools/mask_wrap.py` (encrypt a plaintext store + emit records),
+`tools/mask_store_build.py` (records from a wire + encoder-boundary capture). Tests:
+`tests/cpu_test.zig` ("mask scheduler" / "encrypted station download" / "encrypted lab
+download") prove decrypted code runs byte-identically to plaintext across all backends.

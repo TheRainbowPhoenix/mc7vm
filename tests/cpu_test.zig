@@ -9,6 +9,11 @@ test {
     _ = mc7.cpu;
 }
 
+extern "c" fn fopen(path: [*:0]const u8, mode: [*:0]const u8) ?*anyopaque;
+extern "c" fn fclose(f: *anyopaque) c_int;
+extern "c" fn fwrite(ptr: [*]const u8, size: usize, n: usize, f: *anyopaque) usize;
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+
 fn image(a: std.mem.Allocator, dbs: usize) ![]u8 {
     const f = try a.alloc(u8, z7.db_start + dbs * z7.db_size);
     @memset(f, 0);
@@ -387,4 +392,119 @@ fn hex(a: std.mem.Allocator, h: []const u8) ![]u8 {
     const out = try a.alloc(u8, h.len / 2);
     _ = try std.fmt.hexToBytes(out, h);
     return out;
+}
+
+test "cpu: mask scheduler - real sld-captured 0x712 envelopes decrypt to their exact encoder plaintexts" {
+    const a = std.testing.allocator;
+    const cases = try std.json.parseFromSlice(std.json.Value, a, @embedFile("data/mask_capture.json"), .{});
+    defer cases.deinit();
+    var cpu = Cpu.init(a, .threaded);
+    defer cpu.deinit();
+    cpu.mask_store = @embedFile("data/capture_masks.json");
+    try cpu.install(@embedFile("data/capture.oms"));
+    const arr = cases.value.array;
+    try std.testing.expectEqual(arr.items.len, cpu.blocks.items.len);
+    try std.testing.expectEqual(arr.items.len, cpu.blocks.items.len);
+    for (arr.items, 0..) |case_v, i| {
+        const case_obj = case_v.object;
+        const want_hex = case_obj.get("pt").?.string;
+        const want = try a.alloc(u8, want_hex.len / 2);
+        defer a.free(want);
+        _ = std.fmt.hexToBytes(want, want_hex) catch unreachable;
+        var got: ?[]const u8 = null;
+        for (cpu.blocks.items) |bb| if (bb.number == 1000 + @as(u16, @intCast(i))) { got = bb.code; break; };
+        try std.testing.expect(got != null);
+        try std.testing.expectEqualSlices(u8, want, got.?); // decrypted == what the encoder fed, byte-exact
+    }
+}
+
+test "cpu: mask scheduler - no schedule record rejects the block, no cleartext fallback" {
+    const a = std.testing.allocator;
+    var cpu = Cpu.init(a, .threaded);
+    defer cpu.deinit();
+    cpu.mask_store = "{\"masks\":{}}";
+    try cpu.install(@embedFile("data/capture.oms"));
+    for (cpu.blocks.items) |b|
+        try std.testing.expect(std.mem.startsWith(u8, b.code, &.{ 0xef, 0xbe, 0xad, 0xde })); // envelope left in place
+}
+
+test "cpu: encrypted station download (wrapped Code attributes) decrypts and runs identically to plaintext, all backends" {
+    const a = std.testing.allocator;
+    for ([_]mc7.backend.Kind{ .threaded, .predecoded, .x64, .x64_win64 }) |kind| {
+        var cpu = Cpu.init(a, kind);
+        defer cpu.deinit();
+        cpu.mask_store = @embedFile("data/station_masks.json");
+        try cpu.install(@embedFile("data/station_encrypted.oms"));
+        try std.testing.expectEqual(@as(u32, 0), try cpu.activate());
+        const flat = try image(a, 2);
+        defer a.free(flat);
+        try cpu.startup(flat, &.{}, true);
+        const I = z7.inputs;
+        const Q = z7.outputs;
+        std.mem.writeInt(i16, flat[I + 64 ..][0..2], 13824, .big); // %IW64 -> level 50.0 %
+        flat[I] = 1; // start pump1
+        for (0..3) |_| _ = try cpu.scan(flat);
+        try std.testing.expectEqual(@as(u8, 0b1001), flat[Q] & 0x0f); // Q0.0 pump1, Q0.3 any pump running
+        try std.testing.expectEqual(@as(u8, 1), flat[Q + 1]); // %QB1 mode
+        try std.testing.expectEqual(@as(i16, 500), std.mem.readInt(i16, flat[Q + 80 ..][0..2], .big)); // %QW80 level * 10
+        flat[I] = 0b10; // stop
+        _ = try cpu.scan(flat);
+        try std.testing.expectEqual(@as(u8, 0), flat[Q] & 1);
+        try std.testing.expectEqual(@as(u8, 0), flat[Q + 1]);
+        const db1 = flat[z7.db_start + z7.db_size ..];
+        for (0..4) |i| try std.testing.expectEqual(@as(f32, 50.0), @as(f32, @bitCast(std.mem.readInt(u32, db1[4 + 4 * i ..][0..4], .big)))); // history[0..3]
+        try std.testing.expectEqual(@as(usize, 0), cpu.diag.items.len);
+    }
+}
+
+test "cpu: encrypted lab download (38 wrapped blocks) decrypts and runs identically to plaintext" {
+    const a = std.testing.allocator;
+    var cpu = Cpu.init(a, .threaded);
+    defer cpu.deinit();
+    cpu.mask_store = @embedFile("data/lab_masks.json");
+    try cpu.install(@embedFile("data/lab_encrypted.oms"));
+    try std.testing.expectEqual(@as(u32, 0), try cpu.activate());
+    try std.testing.expectEqual(@as(usize, 14), cpu.dbs.items.len);
+    const flat = try image(a, 32);
+    defer a.free(flat);
+    try cpu.startup(flat, &.{}, true);
+    for (0..50) |_| {
+        const s = try cpu.scan(flat);
+        try std.testing.expectEqual(@as(u32, 1), s.obs);
+        try std.testing.expectEqual(@as(u32, 34), s.calls);
+        try std.testing.expectEqual(@as(u32, 0), s.faults);
+    }
+    try std.testing.expectEqual(@as(usize, 0), cpu.diag.items.len);
+    const db6 = flat[z7.db_start + 6 * z7.db_size ..];
+    try std.testing.expectEqual(@as(u16, 50), std.mem.readInt(u16, db6[6..8], .big)); // B05's cycle counter in its instance DB6
+}
+
+test "cpu: mask scheduler - ZOMSP_KEY_STORE env file path decrypts (no override)" {
+    const a = std.testing.allocator;
+    // write the mask store to a temp file and point ZOMSP_KEY_STORE at it
+    const path = "/tmp/zomsp_ks_masktest.json";
+    const payload = @embedFile("data/capture_masks.json");
+    {
+        const wf = fopen(path, "wb") orelse return error.NoKeyStore;
+        _ = fwrite(payload.ptr, 1, payload.len, wf);
+        _ = fclose(wf);
+    }
+    _ = setenv("ZOMSP_KEY_STORE", path, 1);
+    defer _ = setenv("ZOMSP_KEY_STORE", "", 1);
+    var cpu = Cpu.init(a, .threaded);
+    defer cpu.deinit();
+    cpu.mask_store = null; // exercise the env/file path, not the override
+    try cpu.install(@embedFile("data/capture.oms"));
+    const cases = try std.json.parseFromSlice(std.json.Value, a, @embedFile("data/mask_capture.json"), .{});
+    defer cases.deinit();
+    for (cases.value.array.items, 0..) |case_v, i| {
+        const want_hex = case_v.object.get("pt").?.string;
+        var want: [512]u8 = undefined;
+        const wlen = want_hex.len / 2;
+        _ = std.fmt.hexToBytes(want[0..wlen], want_hex) catch unreachable;
+        var got: ?[]const u8 = null;
+        for (cpu.blocks.items) |bb| if (bb.number == 1000 + @as(u16, @intCast(i))) { got = bb.code; break; };
+        try std.testing.expect(got != null);
+        try std.testing.expectEqualSlices(u8, want[0..wlen], got.?);
+    }
 }

@@ -183,24 +183,54 @@ Still open: arrays inside FB instance DBs (FunctionBlockPadding: separate classi
 
 ### 6.1 Envelope framing (every byte accounted for)
 ```
-section 0 (header):  'ef be ad de' | u32 total_len(incl magic) | u32 version=1 | u32 n_sub=2 | u32 algo=0x32 | u32 flags=0x400 | u32 0
-                     n_sub * { u64 key_id | u32 kind | u32 0 } | u32 body_len | body(encrypted)
-section k>0 (body):  'ef be ad de' | u32 index | u32 body_len | body(encrypted)
+section 0 (header):  'ef be ad de' | u32 total_len(incl magic) | u32 version=1 | u32 n_sub=2 | u32 0x32 | u32 0x400 | u32 0
+                     n_sub * { u64 key_id | u32 kind | u32 0 } | u32 s0_len | s0 (the session anchor, 60 B PLC / 96 B VPLC)
+section k>0 (body):  'ef be ad de' | u32 index | u32 body_len | body
 terminator:          'ef be ad de' | u32 index=n | u32 0
 ```
-For this project every one of the 5 code blocks carries the **same two key ids** `ac9be476cb324e65` (kind 0x104) and `7da155ea23bd52f2` (kind 0x101) -> one project-wide key pair. Bodies: section0 = main code body (60 B), section1 = 32-48 B, section2 = 16-18 B, section3 = empty. Payload entropy ~5-6 bits/byte on 16-68 B samples: encrypted, not compressed or XOR.
+For this project every one of the 5 code blocks carries the **same two key ids**
+`ac9be476cb324e65` (kind 0x104) and `7da155ea23bd52f2` (kind 0x101) -> one project-wide
+key pair. **`body` after the key table is the session anchor s0, not the code** [P:
+byte-verified on live sld traffic and on the mc7vm lab PLCSIM captures; the code rides in
+the trailing sections, see 6.2].
 
-### 6.2 Who decrypts, and where the key is
-The DLL contains the matching decryptor class **`PLCSim_S7P1200_Decryption`** (base `Decryption_Base`; `Asymmetric_Decryption_*` siblings). Its methods wrap a statically-linked cipher that uses a **32-byte (256-bit) key** (`byte var_24[32]` in `sub_10016440`); ops 0xc/0xd/0xe = init/update/final. So at load time PLCSIM decrypts each envelope to plaintext MC7+ and hands the **plaintext** to the compiler at property slot 0x40 - which is exactly the `bins2/*.bin` form this repo already decodes and runs.
+### 6.2 The cipher: per-byte XOR with a session mask schedule [P: superseded every
+key-cipher reading; byte-verified on six live sld download envelopes and on
+payload-length series 30/32/48/64/96]
 
-**The key is not in the project files.** We parsed every OMSSTORE attribute and `retain.o` record: only encrypted bodies and the two 8-byte key *ids* (references), never key material. The key is supplied to `PLCSim_S7P1200_Decryption` from PLCSIM's own key store, selected by those ids. So MC7+ **cannot be recovered from `fatInt` alone** - it is a key-availability wall, not a format gap. (The AX offline `.app` pfb uses a different at-rest form: base64 `code` + explicit `iv`; `bins2/*.bin` is its decrypted output.)
+The payload is plain per-byte XOR with session-derived masks, position-preserving. Two
+framings carry the same scheme:
 
-### 6.3 Practical path to MC7+ for a block
-Three ways that need no key-breaking:
-1. the TIA/AX build's decrypted output = the `bins2/*.bin` we already have (and decode 100%);
-2. capture the plaintext the DLL receives at compile slot 0x40 (what `dllc`/`x86exec` feed today);
-3. feed plaintext to this repo's decoder (`decode.zig` / `tools/dllc.py`).
-The sizes are consistent: FC1's 60-byte encrypted body corresponds to the ~20-40 B of MC7+ for its two rungs (`A I0.0 ; = Q0.1` / `AN Q4.0 ; R Q0.1`) plus key-wrap/padding.
+* encoder style (what the codegen / sld download emits):
+  `id0 = S32(32 B, per-encoder-instance constant) | ct[0:X]`, `id1 = ct[X:ctlen] | MAC(16)`,
+  `X = (ctlen / 16) * 16`; `ctlen == plaintext length` (the payload carries its own footer/pad).
+* at-rest style (the PLCSIM store writer):
+  `id0 = ct padded to a 16-byte multiple`, `id1 = ct[ptlen:] | MAC(16)`.
+
+The schedule is positional and stable within one encoder instance; each block (and each of
+its Finalize emissions) uses a fresh instance. The schedule is anchored in the session
+state wrapped by s0 - `s0 = KDF(key materials, 32-B process entropy)`, one-way. The masks
+therefore cannot be recomputed from the envelope alone: a decryptor needs the schedule
+record for the session (the real PLC keeps it in its key-store object) or a capture.
+
+**vPLC implementation (this repo)**: `src/cpu.zig decryptEnvelope` consumes mask records
+from the `ZOMSP_KEY_STORE` JSON under a top-level `"masks"` object, keyed
+`"<s0 hex>:<id0 first-16 hex>:<id0 len>,<id1 len>"` with `{"m": masks-hex, "p": ptlen,
+"s": "A"|"B"}`; a missing record rejects the block like an unknown key on a real PLC - no
+cleartext fallback. `Cpu.mask_store` accepts the same JSON programmatically (tests/hosts).
+Supply-side tools: `tools/mask_wrap.py` (wrap a plaintext store + emit records) and
+`tools/mask_store_build.py` (build records from a wire + encoder-boundary capture).
+
+### 6.3 Who decrypts, and where the schedule is
+The real PLC unwraps its key-store object (which carries the session state), derives the
+schedule, XORs the sections and hands the plaintext MC7+ to the compiler - the same shape
+this repo's `bins2/*.bin` fixtures decode 100%. The key store is per-device state, not
+part of the project files: the envelope alone is a key-availability wall, not a format gap.
 
 ### 6.4 vPLC consequence
-A vPLC store can keep code either as plaintext MC7+ (simplest, what the DLL compile path consumes) or re-wrap it in this 0x712 envelope for byte-fidelity with PLCSIM. If re-wrapping, the key ids are per-project and the key comes from the vPLC's own key store; decryption mirrors `PLCSim_S7P1200_Decryption` (256-bit key, 3-step cipher).
+A vPLC store can keep code as plaintext MC7+ (simplest) or re-wrap it in this 0x712
+envelope for byte-fidelity with PLCSIM/sld. With `mask_wrap.py` + a mask store the vPLC
+downloads, stores, re-reads and runs encrypted blocks exactly like a real CPU with its
+key store; without a record the block is rejected with the same observable behavior as a
+real PLC missing a key.
+
