@@ -65,7 +65,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("tests/all.zig"),
         .target = target,
         .optimize = optimize,
-        .link_libc = use_libc,
+        .link_libc = true, // the 0x712 envelope decrypt (src/cpu.zig) calls libc; mc7cpu already links it, the VM module stays libc-free
         .imports = &.{.{ .name = "mc7vm", .module = mod }},
     }) });
     const run = b.addRunArtifact(tests);

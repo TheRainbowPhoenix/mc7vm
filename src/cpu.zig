@@ -23,6 +23,79 @@ const vm = @import("vm.zig");
 /// GF(2)-linear identity hash of the DLL (sub_101F3110): XOR of the column of every set bit of the 8-byte identity.
 /// Columns sampled from the real DLL under emulation; CALL_INDEX / NADDR_INDEX_GRANT hash operands of OB123 = hash(reverse(loadable id)) [T].
 pub const hash_cols = [64]u32{ 0x4eae216a, 0x9d5c42d4, 0xce147ebb, 0x68840665, 0xd1080cca, 0x56bce287, 0xad79c50e, 0xae5f710f, 0x0475443b, 0x08ea8876, 0x11d510ec, 0x23aa21d8, 0x475443b0, 0x8ea88760, 0xe9fdf5d3, 0x275710b5, 0xeb490c5f, 0x223ee3ad, 0x447dc75a, 0x88fb8eb4, 0xe55be67b, 0x3e1b37e5, 0x7c366fca, 0xf86cdf94, 0x06cd561b, 0x0d9aac36, 0x1b35586c, 0x366ab0d8, 0x6cd561b0, 0xd9aac360, 0x47f97dd3, 0x8ff2fba6, 0x52a36862, 0xa546d0c4, 0xbe215a9b, 0x88ee4e25, 0xe5706759, 0x3e4c35a1, 0x7c986b42, 0xf930d684, 0x573840bd, 0xae70817a, 0xa84df9e7, 0xa43708dd, 0xbcc2eaa9, 0x8d292e41, 0xeefea791, 0x2951b431, 0xab4db90b, 0xa2378905, 0xb0c3e919, 0x952b2921, 0xdefaa951, 0x4959a9b1, 0x92b35362, 0xd1ca5dd7, 0xf4acfb13, 0x1df50d35, 0x3bea1a6a, 0x77d434d4, 0xefa869a8, 0x2bfc2843, 0x57f85086, 0xaff0a10c };
+extern "c" fn fopen(path: [*:0]const u8, mode: [*:0]const u8) ?*anyopaque;
+extern "c" fn fread(ptr: [*]u8, size: usize, n: usize, f: *anyopaque) usize;
+extern "c" fn fclose(f: *anyopaque) c_int;
+
+/// Decrypt a class-0x712 EncryptionData envelope: AES-256-CTR (zero counter) with the key
+/// named by the envelope's first key id, from the ZOMSP_KEY_STORE JSON file {"<keyid-hex>": "<key-hex>"}.
+/// Returns the decrypted section-0 body (plaintext MC7+ for our envelopes). Errors leave the caller
+/// with the original envelope (the block then compiles-rejects, like an unknown key on a real PLC).
+/// Framing [D: PLCSIM_STORE_FORMAT 6.1]: header = 4-byte magic + 6 * u32 (total, ver, n_sub, algo, flags, 0)
+/// = 28 bytes; then n_sub key entries { u64 key_id LE | u32 kind | u32 0 }, then u32 body_len + body.
+fn decryptEnvelope(a: std.mem.Allocator, env: []const u8) ![]u8 {
+    if (env.len < 4 + 24 + 16) return error.BadEnvelope;
+    const total = std.mem.readInt(u32, env[4..8], .little);
+    const ver = std.mem.readInt(u32, env[8..12], .little);
+    const nsub = std.mem.readInt(u32, env[12..16], .little);
+    const algo = std.mem.readInt(u32, env[16..20], .little);
+    if (ver != 1 or nsub == 0 or nsub > 8 or total > env.len) return error.BadEnvelope;
+    if (algo != 0x32) return error.BadAlgorithm; // 0x32 = AES-256-CTR (our codec; PLCSIM's own cipher stays closed)
+    const kt = 4 + 24; // key table follows the 28-byte header
+    const key_id = std.mem.readInt(u64, env[kt..][0..8], .little); // entry 0: { u64 key_id | u32 kind | u32 0 }
+    const q = kt + 16 * nsub;
+    if (q + 4 > env.len) return error.BadEnvelope;
+    const blen = std.mem.readInt(u32, env[q..][0..4], .little);
+    if (q + 4 + blen > env.len) return error.BadEnvelope;
+    const body = env[q + 4 ..][0..blen];
+
+    const path = std.c.getenv("ZOMSP_KEY_STORE") orelse return error.NoKeyStore;
+    const p = std.mem.sliceTo(path, 0);
+    if (p.len == 0) return error.NoKeyStore;
+    const f = fopen(path, "rb") orelse return error.NoKeyStore;
+    defer _ = fclose(f);
+    const cap = 1 << 20;
+    const buf = try a.alloc(u8, cap);
+    defer a.free(buf);
+    const got = fread(buf.ptr, 1, cap, f);
+    if (got == 0 or got > cap) return error.NoKeyStore;
+    const text: []const u8 = buf[0..got];
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, text, .{});
+    defer parsed.deinit();
+    const obj = (switch (parsed.value) {
+        .object => |o| o,
+        else => return error.NoKeyStore,
+    });
+    var kid_buf: [16]u8 = undefined;
+    const kid_hex = std.fmt.bufPrint(&kid_buf, "{x:0>16}", .{key_id}) catch return error.BadKey;
+    const entry = obj.get(kid_hex) orelse return error.KeyNotFound;
+    const key_hex = switch (entry) {
+        .string => |s| s,
+        else => return error.BadKey,
+    };
+    var key: [32]u8 = undefined;
+    _ = std.fmt.hexToBytes(&key, key_hex) catch return error.BadKey;
+
+    const aes = std.crypto.core.aes.Aes256.initEnc(key);
+    const out = try a.alloc(u8, body.len);
+    var ctr: [16]u8 = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    var i: usize = 0;
+    while (i < body.len) : (i += 16) {
+        var stream: [16]u8 = undefined;
+        aes.encrypt(&stream, &ctr);
+        const n = @min(16, body.len - i);
+        for (0..n) |k| out[i + k] = body[i + k] ^ stream[k];
+        std.mem.writeInt(u128, &ctr, std.mem.readInt(u128, &ctr, .big) +% 1, .big);
+    }
+    return out;
+}
+
+/// The envelope's first key id (0 when the blob is not an envelope); used for the install log.
+fn envKeyID(env: []const u8) u64 {
+    if (env.len < 4 + 24 + 8 or !std.mem.eql(u8, env[0..4], &.{ 0xef, 0xbe, 0xad, 0xde })) return 0;
+    return std.mem.readInt(u64, env[28..36], .little);
+}
+
 pub fn identityHash(id: [8]u8) u32 {
     var h: u32 = 0;
     for (0..64) |i| {
@@ -375,7 +448,24 @@ pub const Cpu = struct {
                 };
                 try c.putDb(d);
             } else {
-                const code = (o.get(oms.aid.code) orelse continue).blob() orelse continue;
+                const raw_code = (o.get(oms.aid.code) orelse continue).blob() orelse continue;
+                // class-0x712 EncryptionData envelope (what SwLoader delivers for hardware-CPU identities and what PLCSIM
+                // stores at rest): 'ef be ad de' | u32 total | u32 ver=1 | u32 n_sub | u32 algo | u32 flags | u32 0
+                //                   | n_sub * { u64 key_id | u32 kind | u32 0 } | u32 body_len | body(encrypted) ...
+                // The vPLC decrypts section 0 with the key from the key store (ZOMSP_KEY_STORE, JSON keyid-hex -> key-hex),
+                // AES-256-CTR, zero counter. An unknown key id leaves the envelope in place: the compile rejects it as before.
+                const code = blk: {
+                    if (raw_code.len > 28 and std.mem.eql(u8, raw_code[0..4], &.{ 0xef, 0xbe, 0xad, 0xde })) {
+                        const kid = envKeyID(raw_code);
+                        if (decryptEnvelope(c.a, raw_code)) |plain| {
+                            std.debug.print("mc7cpu: 0x712 envelope {x:0>16}: decrypted {d} -> {d} bytes\n", .{ kid, raw_code.len, plain.len });
+                            break :blk plain;
+                        } else |e| {
+                            std.debug.print("mc7cpu: 0x712 envelope {x:0>16}: NOT decrypted ({s}); block rejected\n", .{ kid, @errorName(e) });
+                            break :blk raw_code;
+                        }
+                    } else break :blk raw_code;
+                };
                 const b = try c.a.create(Block);
                 defer mem.normalizeConstStrings(b.consts); // assembler pools [n][chars][0] -> S7 [max][len][chars]; AX pools unchanged
                 b.* = .{ .kind = k, .number = num, .rid = o.rid, .name = try c.a.dupe(u8, name), .code = try c.a.dupe(u8, code), .consts = try c.a.dupe(u8, if (o.get(oms.aid.long_constants)) |v| v.blob() orelse "" else ""), .callees = parseCalleeList(c.a, if (o.get(oms.aid.callee_list)) |v| v.blob() orelse "" else "") catch return error.BadCalleeList };
