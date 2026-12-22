@@ -48,6 +48,19 @@ try:
     check('member of a nested FB instance (c1.step, driven by the program)', o.get(g('0x0c 0x0a'), '').startswith('int 2'), o.get(g('0x0c 0x0a')))
     check('STRING member readable', g('0x0a') in o, o.get(g('0x0a')))
     check('retain DINT member readable', o.get(g('0x0f'), '').startswith('dint'), o.get(g('0x0f')))
+    # browse-by-name inputs: the interface attributes of the DB object, as AGLink reads them
+    sys.path.insert(0, os.path.join(root, 'tools')); sys.path.insert(0, os.environ.get('ZYM_ROOT', '/home/claude/zym/zymatik-master'))
+    from zymatik.plf import blockinterface as BI
+    r = subprocess.run(['dotnet', os.path.join(root, 'tools', 'omscli', 'out', 'omscli.dll'), '127.0.0.1', der, 'blob %s 2544' % DB, 'blob %s 2449' % DB], capture_output=True, text=True, timeout=90)
+    got = {}
+    for l in r.stdout.splitlines():
+        m = re.match(r'blob \S+ (\d+) -> \S+ bytes\[\d+\] ([0-9A-F -]+)$', l)
+        if m: got[int(m.group(1))] = bytes.fromhex(m.group(2).replace('-', ' ').replace(' ', ''))
+    check('aid 2544 (BlockInterface) readable from the DB object', 2544 in got, r.stdout[:200])
+    if 2544 in got:
+        xml = BI.unpack(got[2544]).decode()
+        check('names resolve to the LIDs used above (speed=0x0d, w=0x0e, keep=0x0f)', all(re.search('Name="%s"[^>]*LID="%d"' % (n, l), xml) for n, l in (('speed', 13), ('w', 14), ('keep', 15))), xml[:160])
+    check('aid 2449 (IdentES) readable', 2449 in got and BI.unpack(got[2449]).startswith(b'<IdentES'))
 finally:
     p.send_signal(signal.SIGTERM); p.wait(20)
 print('%d checks failed: %s' % (len(fail), fail)); sys.exit(1 if fail else 0)

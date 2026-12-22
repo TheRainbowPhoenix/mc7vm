@@ -135,10 +135,16 @@ def main(src, outp):
         attrs = [A.a_str(A.A_NAME, (p + '_DB').encode()), A.a_u16(A.A_NUM, dbn), A.a_tsb(A.A_VI, 0x92000000 | dbn, init, b'', b''),
                  b'\xa3' + A.vlq(0x1e35) + b'\x00\x10' + struct.pack('>Q', sm)]
         if rr: attrs.append(A.a_blob(0x7f00, b''.join(struct.pack('>II', o, l) for o, l in rr)))
-        out += A.obj(A.rid('DB', dbn), attrs)
+        tobj = b''
         if p not in lad_ident:   # the DB's description_rid (0x92000000 | n) now exists: members by LID instead of a dangling RID
             oi.next_sub = 0x91800000 + 0x100 * dbn     # sub types stay clear of the small RIDs (0x91000001 ..) a PLCSIM / TIA type store uses
             tobj = oi.description(0x92000000 | dbn, units[p].block, size)
+            # symbol names for browse-by-name clients (AGLink): BlockInterface XML (aid 2544) + IdentES (aid 2449) on the DB object itself [T]
+            from zymatik.plf import blockinterface as BI
+            attrs.append(A.a_blob(2544, BI.pack(BI.interface_xml(0x92000000 | dbn, oi.last_members, size), BI.DICTID_BLOCKINTERFACE)))
+            attrs.append(A.a_blob(2449, BI.pack(BI.ident_es_xml(db_optimized=True), BI.DICTID_IDENTES)))
+        out += A.obj(A.rid('DB', dbn), attrs)
+        if p not in lad_ident:
             out += b''.join(o for _r, o in oi.objects) + tobj; oi.objects.clear()
         if p not in lad_ident:   # Program_Alarm keys as mc7cpu reports them (byte offset of the instance in the z7 image)
             alarm_map.update({'%s.%s' % (p, ap): 327680 + 65536 * dbn + off for ap, off in alarm_instances(p, units, sigs)})

@@ -41394,6 +41394,41 @@
    ],
    "links": [],
    "raw": []
+  },
+  {
+   "hidden": [],
+   "order": "",
+   "rid": 48,
+   "parent": 1,
+   "class": 2478,
+   "flags": 48,
+   "aid": 0,
+   "index": 0,
+   "attrs": [
+    [
+     233,
+     {
+      "t": "WString",
+      "v": "PLC_1"
+     }
+    ],
+    [
+     2453,
+     {
+      "t": "ULInt",
+      "v": 0
+     }
+    ],
+    [
+     95,
+     {
+      "t": "WString",
+      "v": "CPU"
+     }
+    ]
+   ],
+   "links": [],
+   "raw": []
   }
  ],
  "bases": {},
