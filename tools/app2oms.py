@@ -1,7 +1,7 @@
 # -*- coding: ascii -*-
 """Turn an AX/TIA .app (loadable.dat + *.bin + *.pfb/*.pfc) into a vPLC download payload: concatenated OMS objects in the exact
 encoding of the PLCSIM store (docs/PLCSIM_STORE_FORMAT.md), as the program download would create them in the PLC.
-  python3 tools/app2oms.py APP_DIR OUT.oms
+  python3 tools/app2oms.py APP OUT.oms          APP = the .app file, or a directory with its contents
 Per block: Name, BlockNumber, Code (plaintext MC7+ = the .bin), LongConstants (pfb immLong), CalleeList (the DLL compile's callee
 table: BE32 size, 12-byte records {kind @+4, BE u16 number @+6, 8-byte identity @+8}).  Identity = loadable id reversed (its DLL hash is
 the CALL_INDEX / NADDR_INDEX_GRANT operand, verified on OB123); table kind = the DLL's (OB 1, FC 2, FB 3, DB 6 - read in the
@@ -68,4 +68,11 @@ def main(app, outp):
         out += obj(rid('DB', n), [a_str(A_NAME, b'IDB%d' % n), a_u16(A_NUM, n), a_tsb(A_VI, 0x92000000 | n, bytes(size), b'', b'')])
     open(outp, 'wb').write(out)
     print('%s: %d blocks, %d instance DBs (%s), %d bytes' % (outp, len(ents), len(dbs), ', '.join('DB%d=%dB' % x for x in sorted(dbs.items())), len(out)))
-if __name__ == '__main__': main(sys.argv[1], sys.argv[2])
+if __name__ == '__main__':
+    if len(sys.argv) != 3: sys.exit('usage: app2oms.py APP(.app file or unpacked directory) OUT.oms')
+    if os.path.isdir(sys.argv[1]): main(sys.argv[1], sys.argv[2])
+    else:       # a .app is a ZIP
+        import tempfile, zipfile
+        with tempfile.TemporaryDirectory() as tmp:
+            with zipfile.ZipFile(sys.argv[1]) as z: z.extractall(tmp)
+            main(tmp, sys.argv[2])

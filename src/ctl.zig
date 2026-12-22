@@ -7,7 +7,7 @@ pub const header_size: u32 = 4096;
 pub const ndiag = 64;
 pub const frame_magic = "MC7VPLC1";
 
-pub const Cmd = enum(u32) { none = 0, install = 1, activate = 2, download = 3, run = 4, stop = 5, save_retain = 6, warm_restart = 7, cold_restart = 8, shutdown = 9, cycle = 10, _ };
+pub const Cmd = enum(u32) { none = 0, install = 1, activate = 2, download = 3, run = 4, stop = 5, save_retain = 6, warm_restart = 7, cold_restart = 8, shutdown = 9, cycle = 10, replace = 11, _ };
 pub const State = enum(u32) { boot = 0, stop = 1, run = 2, off = 3 };
 
 pub const Ctl = extern struct {

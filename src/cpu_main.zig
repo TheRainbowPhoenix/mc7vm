@@ -18,8 +18,13 @@ fn mapFile(path: [:0]const u8, len: usize) ![]u8 {
 /// Execute one control-block request (include/mc7ctl.h).  Returns the result word.
 fn command(a: std.mem.Allocator, k: *mc7.ctl.Ctl, cmd: mc7.ctl.Cmd, cpu: *mc7.cpu.Cpu, flash: *mc7.store.Flash, flat: []u8, running: *bool, agg: *mc7.cpu.ScanStat) !i32 {
     switch (cmd) {
-        .install, .download => {
+        .install, .download, .replace => {
             const pay = k.payload()[0..@min(k.payload_len, k.payload_capacity)];
+            if (cmd == .replace) {
+                mc7.oms.freeAll(a, try mc7.oms.decodeAll(a, pay)); // refuse a broken payload before anything is dropped
+                try flash.erase();
+                cpu.clear();
+            }
             const nobj = try flash.commit(pay); // load memory first (passive -> active), then the CPU tables
             try cpu.install(pay);
             if (cmd == .install) return @intCast(nobj);
@@ -182,7 +187,7 @@ pub fn main(init: std.process.Init) !void {
         if (ctl) |k| if (k.pending()) |cmd| {
             const r = command(a, k, cmd, &cpu, &flash, flat, &running, &agg) catch -1;
             k.ack(r);
-            if (cmd == .download or cmd == .activate) rejected = @intCast(@max(r, 0));
+            if (cmd == .download or cmd == .replace or cmd == .activate) rejected = @intCast(@max(r, 0));
             if (cmd == .shutdown) {
                 publish(k, &cpu, rejected, &agg, 0, false, &diag_seen);
                 k.state = @intFromEnum(mc7.ctl.State.off);

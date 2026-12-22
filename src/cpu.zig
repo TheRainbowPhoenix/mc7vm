@@ -53,7 +53,10 @@ pub fn kindOfTable(tkind: u8) ?Kind {
 pub fn parseCalleeList(a: std.mem.Allocator, b: []const u8) ![]Callee {
     if (b.len < 4) return a.alloc(Callee, 0);
     const total = std.mem.readInt(u32, b[0..4], .big);
-    const n: usize = if (total >= 12) (total - 12) / 12 else 0;
+    if (total > b.len - 4) return error.BadCalleeList;
+    // Two forms exist: ours and the DLL's end in an all-zero record, AX SwLoader's (S7-1500V target) has the entries only [T: 3.9.2]
+    var n: usize = total / 12;
+    if (n > 0 and b[12 * (n - 1) + 4] == 0) n -= 1;
     const out = try a.alloc(Callee, n);
     for (out, 0..) |*c, i| {
         const r = 12 * i + 4;
@@ -257,6 +260,17 @@ pub const Cpu = struct {
         c.type_src.deinit(c.a);
         for (&c.table) |*t| t.deinit(c.a);
         c.diag.deinit(c.a);
+    }
+    /// drop the whole program (blocks, DBs, type descriptions); process images, diagnostics and limits stay
+    pub fn clear(c: *Cpu) void {
+        for (c.blocks.items) |b| c.freeBlock(b);
+        for (c.dbs.items) |d| c.freeDb(d);
+        for (c.type_src.items) |t| c.a.free(t);
+        c.blocks.clearRetainingCapacity();
+        c.dbs.clearRetainingCapacity();
+        c.type_src.clearRetainingCapacity();
+        c.clearTypes();
+        for (&c.table) |*t| t.clearRetainingCapacity();
     }
     fn freeBlock(c: *Cpu, b: *Block) void {
         if (b.module) |*m| m.deinit();
@@ -866,4 +880,21 @@ test "cpu: identity hash matches OB123's CALL_INDEX / NADDR_INDEX_GRANT operands
         std.mem.reverse(u8, &r);
         try std.testing.expectEqual(cs.h, identityHash(r));
     }
+}
+
+test "callee list with and without the zero terminator" {
+    const a = std.testing.allocator;
+    const rec = [_]u8{ 2, 0, 0, 1, 0x57, 0xa6, 0x7c, 0x65, 0x31, 0x39, 0x02, 0x3d };
+    const bare = [_]u8{ 0, 0, 0, 12 } ++ rec;
+    const ended = [_]u8{ 0, 0, 0, 24 } ++ rec ++ @as([12]u8, @splat(0));
+    for ([_][]const u8{ &bare, &ended }) |b| {
+        const l = try parseCalleeList(a, b);
+        defer a.free(l);
+        try std.testing.expectEqual(@as(usize, 1), l.len);
+        try std.testing.expectEqual(@as(u16, 1), l[0].number);
+    }
+    const none = try parseCalleeList(a, &.{ 0, 0, 0, 0 });
+    defer a.free(none);
+    try std.testing.expectEqual(@as(usize, 0), none.len);
+    try std.testing.expectError(error.BadCalleeList, parseCalleeList(a, &.{ 0, 0, 0, 24, 2 }));
 }

@@ -46,6 +46,14 @@ pub const Flash = struct {
         try cwd.writeFile(f.io, .{ .sub_path = vp, .data = v.items });
     }
 
+    /// remove every stored object (before a download that replaces the whole program); the retentive image stays
+    pub fn erase(f: *const Flash) !void {
+        const d = try f.path("SIMATIC.S7S/OMSSTORE", .{});
+        defer f.a.free(d);
+        try Io.Dir.cwd().deleteTree(f.io, d);
+        try f.format();
+    }
+
     /// Persist one download (concatenated OMS objects).  Returns the number of objects written.
     pub fn commit(f: *const Flash, payload: []const u8) !usize {
         const cwd = Io.Dir.cwd();
@@ -89,7 +97,7 @@ pub const Flash = struct {
         while (try w.next(f.io)) |e| {
             if (e.kind != .file) continue;
             if (std.mem.endsWith(u8, e.path, ".new")) continue; // interrupted download
-            if (std.mem.indexOf(u8, e.path, "/0/") == null) continue; // core objects only (1/ = design-time companions)
+            if (std.mem.indexOf(u8, e.path, "/0/") == null and std.mem.indexOf(u8, e.path, "\\0\\") == null) continue; // core objects only (1/ = design-time companions)
             const bytes = try e.dir.readFileAlloc(f.io, e.basename, f.a, .limited(16 << 20));
             defer f.a.free(bytes);
             cpu.install(bytes) catch continue; // a file the codec does not understand (HW objects) is skipped, like the vPLC ignores it

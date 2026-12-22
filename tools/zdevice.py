@@ -180,6 +180,13 @@ def apply_identity(dev):
                 if 'firmware_prefix' in ident: b[p + 40] = ord(ident['firmware_prefix'][0])
                 if 'firmware' in ident: b[p + 41:p + 44] = bytes(ident['firmware'])
                 a[1] = {'t': 'Blob', 'k': a[1].get('k', 0), 'v': bytes(b).hex()}
+            if a[0] == 306 and 'article_number' in ident:      # ServerVersion in the session create reply: "1;6ES7 ...;V2.9"
+                for m in a[1].get('m', []):
+                    if isinstance(m[1].get('v'), str):
+                        m[1]['v'] = re.sub(r'(?<=;)6ES7 [0-9A-Z]{3}-[0-9A-Z]{5}-[0-9A-Z]{4}', ident['article_number'], m[1]['v'])
+            if a[0] == 4114 and 'article_number' in ident and a[1].get('t') == 'Blob' and 'v' in a[1]:
+                b = bytearray(bytes.fromhex(a[1]['v']))
+                if len(b) == 60 and b[8:13] == b'6ES7 ': b[8:28] = fixed(ident['article_number'], 20); a[1]['v'] = bytes(b).hex()
             if a[0] == 4063 and a[1].get('t') == 'Blob' and 'v' in a[1]:
                 b = bytearray(bytes.fromhex(a[1]['v']))
                 if len(b) == 60 and b[:2] == b'\x00\x21':

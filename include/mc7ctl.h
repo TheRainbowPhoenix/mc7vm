@@ -30,7 +30,9 @@ enum mc7ctl_cmd {
     MC7CTL_WARM_RESTART = 7,  /* re-lay out every DB from start values + retain.o                                             */
     MC7CTL_COLD_RESTART = 8,  /* re-lay out every DB from start values only                                                   */
     MC7CTL_SHUTDOWN = 9,      /* power off: retain.o, then mc7cpu exits                                                       */
-    MC7CTL_CYCLE = 10         /* (test hook, not a PLC function) in STOP: run exactly one scan now        result = faults    */
+    MC7CTL_CYCLE = 10,        /* (test hook, not a PLC function) in STOP: run exactly one scan now        result = faults    */
+    MC7CTL_REPLACE = 11       /* DOWNLOAD that replaces the whole program: blocks, DBs and types not in   result = rejected  */
+                              /* the payload are gone, flash included (an AX SwLoader / TIA full load)                     */
 };
 enum mc7ctl_state { MC7CTL_BOOT = 0, MC7CTL_STATE_STOP = 1, MC7CTL_STATE_RUN = 2, MC7CTL_STATE_OFF = 3 };
 

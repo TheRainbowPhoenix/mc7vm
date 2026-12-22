@@ -22,9 +22,10 @@ fixed RIDs, also inside a DLTransaction) change the device tree; program objects
 CPU, and the tree is saved to <flash>/device.zdev, which a reboot loads.
 
 python3 examples/omsp_vplc_host.py --payload A.oms [--payload B.oms] --cert C --key K [--port 102] [--ready FILE] [--seconds S]
-                                   [--inputs] [--flash DIR] [--device D.json|D.zdev]   SIGUSR1 = power cycle (stop, warm restart, run)
+                                   [--inputs] [--flash DIR] [--device D.json|D.zdev]   SIGUSR1 = power cycle (stop, warm restart, run; not on Windows)
+                                   [--cpu 1500V] [--z7 Z7_REPO] [--tls-library LIBSSL]     (docs/LOADING_PROGRAMS.md)
 """
-import argparse, ctypes, glob, json, mmap, os, signal, struct, subprocess, sys, tempfile, threading, time
+import argparse, atexit, ctypes, glob, json, mmap, os, signal, struct, subprocess, sys, tempfile, threading, time
 here = os.path.dirname(os.path.abspath(__file__)); root = os.path.abspath(os.path.join(here, '..'))
 sys.path.insert(0, os.path.join(root, 'tools'))
 import omsstore, omsdbtype as T, zdevice as Z, omsval as V, omspdict
@@ -33,7 +34,7 @@ ap = argparse.ArgumentParser()
 ap.add_argument('--payload', action='append', default=[])
 ap.add_argument('--cert', required=True); ap.add_argument('--key', required=True)
 ap.add_argument('--port', type=int, default=102); ap.add_argument('--ready'); ap.add_argument('--seconds', type=float, default=0)
-ap.add_argument('--z7', default=(glob.glob('/tmp/z7m/z7*') or [''])[0]); ap.add_argument('--backend', default='x64')
+ap.add_argument('--z7', default=os.environ.get('Z7_ROOT') or next((p for p in [os.path.join(root, '..', 'z7'), *glob.glob('/tmp/z7m/z7*')] if os.path.isdir(p)), ''), help='z7 repository (default: $Z7_ROOT, else ../z7)'); ap.add_argument('--backend', default='x64')
 ap.add_argument('--inputs', action='store_true', help='drive station inputs (I0.0 start pump 1, IW64 level 50 %)')
 ap.add_argument('--flash', help='flash directory (kept across runs: power cycles / reboots)')
 ap.add_argument('--frame', type=int, default=1 << 16, help='fixed length of the program upload object 2000/42')
@@ -42,7 +43,22 @@ ap.add_argument('--user', help='UAC user name for --password (zomsp_user_passwor
 ap.add_argument('--cycle-us', type=int, default=0, help='fixed OB cycle period in us (0: free running)')
 ap.add_argument('--alarms', help='alarm table JSON [{"id", "name", "bit": "M10.0", "text"}]: bit edges -> DAI events (subsystem 8)')
 ap.add_argument('--device', help='device description: zdevice JSON or compiled .zdev (default: minimal tree)')
+ap.add_argument('--cpu', help='CPU identity to report: 1500V (virtual CPU: AX SwLoader sends it plain MC7+ code), or an article number "6ES7 xxx-xxxxx-xxxx". Default: the device\'s own')
+ap.add_argument('--tls-library', help='libssl to load (default: $ZOMSP_TLS_LIBRARY, else the system one / the one Python ships on Windows)')
 args = ap.parse_args()
+WIN = os.name == 'nt'
+import socket
+with socket.socket() as probe:      # the listener allows port sharing: a forgotten second host would take connections at random ("Wrong certificate")
+    probe.settimeout(1)
+    if probe.connect_ex(('127.0.0.1', args.port)) == 0: raise SystemExit('port %d is already in use: is another host (or PLCSIM / TIA service) running?' % args.port)
+# SwLoader takes any "6ES7 58x" article for the S7-1500V family [D: AX MlfbUtils.GetCpu1500]; this number is nominal, not an orderable one
+CPU_ARTICLES = {'1500V': '6ES7 585-0AA00-0AB0'}
+def tls_library():
+    if args.tls_library or os.environ.get('ZOMSP_TLS_LIBRARY'): return args.tls_library or os.environ['ZOMSP_TLS_LIBRARY']
+    if WIN: found = [p for d in (os.path.join(sys.base_prefix, 'DLLs'), sys.base_prefix, os.path.join(sys.base_prefix, 'Library', 'bin')) for p in sorted(glob.glob(os.path.join(d, 'libssl-*.dll')), reverse=True)]
+    else: found = [p for p in ('/usr/lib/x86_64-linux-gnu/libssl.so.3', '/usr/lib64/libssl.so.3', '/usr/lib/libssl.so.3', '/lib/x86_64-linux-gnu/libssl.so.3') if os.path.exists(p)]
+    if not found: raise SystemExit('no libssl found: pass --tls-library')
+    return found[0]
 sys.path.insert(0, os.path.join(args.z7, 'examples', 'zomsp'))
 from zomsp import Server, Library, vlq
 
@@ -232,7 +248,7 @@ class Host:
         return self.put_node(n, view, val) if n else NOT_FOUND
 
 # ---- device tree ------------------------------------------------------------------------------------------------------------------
-PROGRAM_PREFIX = {0x8a0e, 0x8a11, 0x8a12, 0x8a13, 0x8a20, 0x8a24, 0x8a32, 0x89fd}   # DB, EsInfo, FB, FC, system FB, system UDT, OB, UDT
+PROGRAM_PREFIX = {0x8a0e, 0x8a11, 0x8a12, 0x8a13, 0x8a20, 0x8a24, 0x8a32, 0x8a50, 0x8a51, 0x8a57, 0x89fd}   # DB, EsInfo, FB, FC, system FB, system UDT, OB (+ cyclic, diagnostic, program-cycle classes: AX), UDT
 def program_rid(rid): return rid >> 16 in PROGRAM_PREFIX or rid >> 24 in (0x90, 0x92)  # + type descriptions (0x219 children)
 def program_parent(rid): return 0x219 if rid >> 24 in (0x90, 0x92) else 3
 
@@ -284,6 +300,7 @@ else: device_json, image = (json.load(open(args.device)) if args.device else min
 if os.path.exists(saved) and not args.payload:   # reboot: the tree as the last download / configuration left it
     image, device_json = open(saved, 'rb').read(), None
     print('device: %s (saved by the last run)' % saved, flush=True)
+if args.cpu and device_json is None: print('--cpu ignored: a compiled or saved device tree (%s) keeps its identity; use a new --flash directory' % (saved if os.path.exists(saved) else args.device), flush=True)
 live = (device_json or {}).get('live') or (json.load(open(os.path.join(work, 'device.live.json'))) if os.path.exists(os.path.join(work, 'device.live.json')) else {})
 live = {k: [Z.num(x) for x in v] for k, v in live.items()} or minimal_device()['live']
 if device_json is not None:
@@ -296,6 +313,9 @@ if device_json is not None:
         cls = {rid: 511 for rid, fl, raw in Z.store_objects(payload) if program_parent(rid) == 0x219}
         for rid, fl, raw in Z.store_objects(payload):
             for o in Z.json_object(Z.store_to_wire(raw, cls.get(rid)), program_parent(rid)): device_json['objects'].append(o)
+    if args.cpu:
+        device_json.setdefault('identity', {})['article_number'] = CPU_ARTICLES.get(args.cpu.upper(), args.cpu)
+        print('CPU identity: %s' % device_json['identity']['article_number'], flush=True)
     omspdict.apply(device_json)      # rid 10000: the classes a client SDK needs before it can decode anything below ASRoot
     image = Z.compile_image(device_json)
     json.dump({k: v for k, v in live.items()}, open(os.path.join(work, 'device.live.json'), 'w'))
@@ -323,9 +343,12 @@ def field_value(fields, aid):
 dis_stored = {o['rid']: field_value(o['fields'], 2237) for o in objs if o['rid'] in set(live.get('dis', []))}
 host = Host(program_src if not args.payload else None)
 shm, ctlp = os.path.join(work, 's7_plc_shm'), os.path.join(work, 'ctl.shm')
-cpu = subprocess.Popen([os.path.join(root, 'zig-out', 'bin', 'mc7cpu'), '--flash', os.path.join(work, 'flash'), '--shm', shm, '--max-dbs', str(MAXDB), *(['--cycle-us', str(args.cycle_us)] if args.cycle_us else []),
+cpu = subprocess.Popen([os.path.join(root, 'zig-out', 'bin', 'mc7cpu.exe' if WIN else 'mc7cpu'), '--flash', os.path.join(work, 'flash'), '--shm', shm, '--max-dbs', str(MAXDB), *(['--cycle-us', str(args.cycle_us)] if args.cycle_us else []),
                         '--ctl', ctlp, '--ctl-capacity', str(1 << 20), '--backend', args.backend], stderr=open(os.path.join(work, 'mc7cpu.log'), 'a'))
-br = ctypes.CDLL(os.path.join(root, 'bridge', 'libvplc_bridge.so'))
+atexit.register(lambda: cpu.poll() is None and cpu.kill())      # a failed start must not leave the CPU process behind
+ZOMSP_LIB = os.path.abspath(os.path.join(args.z7, 'zig-out', *(('bin', 'zomsp.dll') if WIN else ('lib', 'libzomsp.so'))))
+if WIN: os.add_dll_directory(os.path.dirname(ZOMSP_LIB))      # vplc_bridge.dll imports zomsp.dll
+br = ctypes.CDLL(os.path.join(root, 'bridge', 'vplc_bridge.dll' if WIN else 'libvplc_bridge.so'))
 br.vplc_bridge_open.restype = ctypes.c_void_p; br.vplc_bridge_open.argtypes = [ctypes.c_char_p, ctypes.c_uint32]
 br.vplc_bridge_post.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_char_p, ctypes.c_uint32, ctypes.c_uint32]
 br.vplc_bridge_attach.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32]
@@ -341,7 +364,7 @@ if host.payload:
     print('download: %d bytes, result %d (rejected blocks)' % (len(host.payload), br.vplc_bridge_post(b, 3, host.payload, len(host.payload), 10000)), flush=True)
 f = open(shm, 'r+b'); host.mem = mmap.mmap(f.fileno(), DB0 + MAXDB * DBSZ)
 
-lib = Library(os.path.join(args.z7, 'zig-out', 'lib', 'libzomsp.so'))
+lib = Library(ZOMSP_LIB)
 mapping = os.path.join(work, 'omsp.shm')          # runtime object tree: rebuilt at every boot, like a CPU's
 if os.path.exists(mapping): os.remove(mapping)
 srv = Server(mapping, lib)
@@ -376,7 +399,7 @@ lib.check(srv.dll.zomsp_device_load(srv.handle, image, len(image)))
 device_loaded = True
 srv.dll.zomsp_device_insert.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_char_p, ctypes.c_size_t]
 srv.dll.zomsp_device_delete.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
-ctl_map = mmap.mmap(os.open(ctlp, os.O_RDONLY), 4096, prot=mmap.PROT_READ)
+ctl_file = open(ctlp, 'rb'); ctl_map = mmap.mmap(ctl_file.fileno(), 4096, access=mmap.ACCESS_READ)
 def cpu_state(): return 8 if struct.unpack_from('<I', ctl_map, 36)[0] == 2 else 4     # OperatingState RUN 8 / STOP 4 [D]
 def c_live_read(user, rid, aid, path, plen, out, cap, outlen):
     try:
@@ -589,13 +612,15 @@ def alarm_edge(al, on, src):
             elif device_loaded: srv.dll.zomsp_device_delete(srv.handle, 0x72100000 + al['id'])
             print('alarm %d %-8s %s (%s)' % (al['id'], al['name'], 'coming' if on else 'going', src), flush=True)
 
-port = srv.start(args.cert, args.key, '/usr/lib/x86_64-linux-gnu/libssl.so.3', args.port)
+port = srv.start(args.cert, args.key, tls_library(), args.port)
 print('zOMSp serving on 127.0.0.1:%d, mc7cpu pid %d, work dir %s, z7 shm %s' % (port, cpu.pid, work, shm), flush=True)
 if args.ready: open(args.ready, 'w').write(str(port))
 
 stop = [False]; cycle = [False]
 signal.signal(signal.SIGTERM, lambda *_: stop.__setitem__(0, True))
-signal.signal(signal.SIGUSR1, lambda *_: cycle.__setitem__(0, True))
+signal.signal(signal.SIGINT, lambda *_: stop.__setitem__(0, True))
+if hasattr(signal, 'SIGBREAK'): signal.signal(signal.SIGBREAK, lambda *_: stop.__setitem__(0, True))      # Windows Ctrl+Break
+if hasattr(signal, 'SIGUSR1'): signal.signal(signal.SIGUSR1, lambda *_: cycle.__setitem__(0, True))
 t0 = time.monotonic(); uploads = 0
 try:
     while not stop[0] and (not args.seconds or time.monotonic() - t0 < args.seconds):
@@ -621,9 +646,10 @@ try:
             for k, r, *_ in batch:
                 if k == 3: program.pop(r, None)
             if new:
-                program.update(new); payload = b''.join(new[r] for r in sorted(new, key=lambda r: (0 if r >> 24 in (0x90, 0x92) else 1, r)))
-                bad = br.vplc_bridge_post(b, 3, payload, len(payload), 10000)
-                print('program download: %d objects -> CPU, %d code blocks REJECTED%s' % (len(new), bad,
+                program.update(new); send = program if full else new      # a full load replaces the CPU's program, anything else adds to it
+                payload = b''.join(send[r] for r in sorted(send, key=lambda r: (0 if r >> 24 in (0x90, 0x92) else 1, r)))
+                bad = br.vplc_bridge_post(b, 11 if full else 3, payload, len(payload), 10000)
+                print('program download (%s): %d objects -> CPU, %d code blocks rejected%s' % ('full' if full else 'delta', len(send), bad,
                       ' (encrypted for the reported CPU type? the VM runs plain MC7+ only)' if bad > 0 else ''), flush=True)
                 with host.lock: host.rebuild(b''.join(program[r] for r in sorted(program, key=lambda r: (0 if r >> 24 in (0x90, 0x92) else 1, r))))
             need = -srv.dll.zomsp_device_export(srv.handle, None, 0); buf = ctypes.create_string_buffer(need)
