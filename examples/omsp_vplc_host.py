@@ -669,7 +669,7 @@ try:
             print('power cycle: stop %d warm %d run %d' % (br.vplc_bridge_post(b, 5, None, 0, 3000), br.vplc_bridge_post(b, 7, None, 0, 5000), br.vplc_bridge_post(b, 4, None, 0, 3000)), flush=True)
         if br.vplc_bridge_uploads(b) != uploads:
             uploads = br.vplc_bridge_uploads(b); print('program download over OMSp #%d: result %d' % (uploads, br.vplc_bridge_last_result(b)), flush=True)
-        if changes and (flush[0] or time.monotonic() - changes[-1][5] > 0.3):     # a TIA download / configuration settled
+        if changes and (flush[0] or time.monotonic() - changes[-1][5] > 0.3 or len(changes) > 4096):     # a TIA download / configuration settled, or (leak guard) continuous sub-300ms changes never going idle
             batch, changes[:] = list(changes), []
             new = {}; full = False; bad = 0
             for k, r, par, c, d, t in batch:
